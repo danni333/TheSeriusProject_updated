@@ -47,6 +47,8 @@ struct StressResult
     float avg_tps = 0.0f;
     float p50_latency_ms = 0.0f;
     float p99_latency_ms = 0.0f;
+    float p50_ttft_ms = 0.0f;  // time-to-first-token, stream mode only
+    float p99_ttft_ms = 0.0f;
     float error_rate = 0.0f;
     size_t total_requests = 0;
     size_t total_errors = 0;
@@ -55,6 +57,7 @@ struct StressResult
     std::vector<std::pair<float, size_t>> vram_timeline;  // (timestamp, bytes)
     std::vector<std::pair<float, size_t>> ram_timeline;   // (timestamp, bytes)
     std::vector<float> latencies_ms;
+    std::vector<float> ttft_ms;  // per-request TTFT samples (stream mode)
 };
 
 struct ChaosResult

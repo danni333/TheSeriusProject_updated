@@ -293,6 +293,11 @@ void StressRunner::finalize_metrics(StressResult &result, std::mutex &mtx,
         result.p50_latency_ms = calculate_percentile(result.latencies_ms, 50.0f);
         result.p99_latency_ms = calculate_percentile(result.latencies_ms, 99.0f);
     }
+    if (!result.ttft_ms.empty()) {
+        std::sort(result.ttft_ms.begin(), result.ttft_ms.end());
+        result.p50_ttft_ms = calculate_percentile(result.ttft_ms, 50.0f);
+        result.p99_ttft_ms = calculate_percentile(result.ttft_ms, 99.0f);
+    }
     if (result.total_requests > 0) {
         result.error_rate = static_cast<float>(result.total_errors) / result.total_requests;
     }

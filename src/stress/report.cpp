@@ -26,7 +26,10 @@ std::string generate_report(const StressResult &result, const StressConfig &conf
                        {"error_rate", result.error_rate},
                        {"total_requests", result.total_requests},
                        {"total_errors", result.total_errors},
-                       {"total_tokens", result.total_tokens}};
+                       {"total_tokens", result.total_tokens},
+                       {"ttft_p50_ms", result.p50_ttft_ms},
+                       {"ttft_p99_ms", result.p99_ttft_ms},
+                       {"ttft_samples", result.ttft_ms.size()}};
 
         nlohmann::json tps_data;
         for (const auto &[time, tps] : result.tps_timeline) {
@@ -85,6 +88,10 @@ std::string generate_report(const StressResult &result, const StressConfig &conf
         row("Total Reqs", std::to_string(result.total_requests));
         row("Total Tokens", std::to_string(result.total_tokens));
         row("Total Errors", std::to_string(result.total_errors));
+        if (!result.ttft_ms.empty()) {
+            row("TTFT p50", std::to_string(result.p50_ttft_ms) + " ms");
+            row("TTFT p99", std::to_string(result.p99_ttft_ms) + " ms");
+        }
         ss << "  └──────────────┴────────────┘\n\n";
 
         // Memory leak detection: compare the median of the last samples

@@ -35,8 +35,9 @@ class StressWorker
     int interval_ms_;
     bool stream_;
 
-    /// Send a single HTTP request to the server; outputs latency and generated tokens
-    bool send_request(float &latency_ms, int &completion_tokens);
+    /// Send a single HTTP request to the server; outputs latency, generated
+    /// tokens and (stream mode only) time-to-first-token in ms.
+    bool send_request(float &latency_ms, int &completion_tokens, float &ttft_ms);
 };
 
 }  // namespace stress
