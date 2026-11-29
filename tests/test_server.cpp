@@ -367,4 +367,66 @@ TEST(ServerTest, MultiModelRegistry)
     server_thread.join();
 }
 
+TEST(ServerTest, ConcurrentChatCompletions)
+{
+    int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::model::LLamaConfig config;
+    config.vocab_size = 100;
+    config.hidden_size = 64;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 4;
+    config.intermediate_size = 128;
+    config.num_hidden_layers = 1;
+    config.max_position_embeddings = 64;
+
+    auto model = std::make_unique<serius::model::LLaMAModel>(config);
+    auto tokenizer = std::make_unique<serius::BPETokenizer>();
+
+    serius::server::Server server(static_cast<uint16_t>(port));
+    server.set_model_name("llama-conc");
+    server.set_llama_model(std::move(model), std::move(tokenizer));
+
+    std::thread server_thread([&] { server.run(); });
+
+    httplib::Client probe("127.0.0.1", port);
+    wait_for_server(probe);
+
+    // 10 parallel chat requests: inference is serialized by inference_mutex_,
+    // so every request must still complete with 200 — no crash, no 500s.
+    constexpr int kClients = 10;
+    std::vector<int> statuses(kClients, -1);
+    std::vector<std::string> errors(kClients);
+    std::vector<std::thread> workers;
+    workers.reserve(kClients);
+    for (int i = 0; i < kClients; ++i) {
+        workers.emplace_back([&, i] {
+            httplib::Client client("127.0.0.1", port);
+            client.set_connection_timeout(10);
+            client.set_read_timeout(30);
+            nlohmann::json body = {
+                {"model", "llama-conc"},
+                {"messages", {{{"role", "user"}, {"content", "Hi " + std::to_string(i)}}}} ,
+                {"max_tokens", 4},
+                {"temperature", 0.0f}
+            };
+            auto res = client.Post("/v1/chat/completions", body.dump(), "application/json");
+            if (res) {
+                statuses[i] = res->status;
+            } else {
+                errors[i] = res.error() == httplib::Error::Success ? "" : httplib::to_string(res.error());
+            }
+        });
+    }
+    for (auto &t : workers) t.join();
+
+    for (int i = 0; i < kClients; ++i) {
+        EXPECT_EQ(statuses[i], 200) << "client " << i << " error: " << errors[i];
+    }
+
+    server.stop();
+    server_thread.join();
+}
+
 }  // namespace
