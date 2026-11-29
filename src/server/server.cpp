@@ -1544,6 +1544,16 @@ int Server::run()
         spdlog::info("Ops endpoints (/health, /metrics) also listening on {}:{}", host_, config_.health_port);
     }
 
+    // WebSocket listener for streaming chat (RFC 6455, own TCP socket —
+    // httplib has no WS support). Same JSON-in/SSE-out contract as
+    // /v1/chat/completions.
+    if (config_.ws_port != 0 && config_.ws_port != config_.port &&
+        config_.ws_port != config_.health_port) {
+        // Not detached: stop() joins it (the accept loop polls stop_requested_
+        // every 200 ms, so the join returns promptly).
+        ws_thread_ = std::thread([this] { ws_listener_loop(); });
+    }
+
     spdlog::info("Serius server listening on {}:{}", host_, port_);
 
     // httplib treats any accept() error other than EMFILE/EINTR/EAGAIN as
@@ -1580,6 +1590,11 @@ void Server::stop()
     }
     if (ops_thread_.joinable()) {
         ops_thread_.join();
+    }
+    // Wake the WS accept loop: it polls with a 200 ms timeout, so it exits
+    // on its own once stop_requested_ is set — no socket close needed here.
+    if (ws_thread_.joinable()) {
+        ws_thread_.join();
     }
 }
 

@@ -93,6 +93,7 @@ int cmd_serve(int argc, char **argv)
     parser.add_flag({"health-port", "", "Dedicated port for /health and /metrics (0 = disabled)", true, "0"});
     parser.add_flag({"guardrails", "", "Enable phrase-based input/output guardrails", false, ""});
     parser.add_flag({"guardrail-phrases", "", "Comma-separated phrases that trigger guardrails", true, ""});
+    parser.add_flag({"ws-port", "", "WebSocket port for streaming chat (0 = disabled)", true, "0"});
 
     if (!parser.parse(argc, argv)) {
         std::cerr << "Error: " << parser.error() << "\n";
@@ -166,6 +167,7 @@ int cmd_serve(int argc, char **argv)
     config.default_top_p = parser.get_float("top-p", defaults::kTopP);
     config.ui_dir = resolve_ui_dir(parser.get("ui"));
     config.health_port = static_cast<uint16_t>(parser.get_int("health-port", 0));
+    config.ws_port = static_cast<uint16_t>(parser.get_int("ws-port", 0));
     config.enable_guardrails = parser.has("guardrails");
     {
         const std::string phrases = parser.get("guardrail-phrases");

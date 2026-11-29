@@ -6,8 +6,23 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "server/metrics.h"
 #include "tokenizer/bpe.h"
@@ -477,4 +492,201 @@ TEST(ServerTest, GuardrailsBlockInput)
     server_thread.join();
 }
 
+// --- Minimal WebSocket client (RFC 6455) for the ws_port E2E test ---
+#if defined(_WIN32)
+using ws_fd_t = SOCKET;
+constexpr ws_fd_t kWsBad = INVALID_SOCKET;
+void ws_test_close(ws_fd_t fd) { closesocket(fd); }
+int ws_test_send(ws_fd_t fd, const char *d, size_t n) { return send(fd, d, static_cast<int>(n), 0); }
+int ws_test_recv(ws_fd_t fd, char *d, size_t n) { return recv(fd, d, static_cast<int>(n), 0); }
+#else
+using ws_fd_t = int;
+constexpr ws_fd_t kWsBad = -1;
+void ws_test_close(ws_fd_t fd) { close(fd); }
+int ws_test_send(ws_fd_t fd, const char *d, size_t n) { return send(fd, d, n, MSG_NOSIGNAL); }
+int ws_test_recv(ws_fd_t fd, char *d, size_t n) { return recv(fd, d, n, 0); }
+#endif
+
+bool ws_test_read_full(ws_fd_t fd, char *dst, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        const int n = ws_test_recv(fd, dst + off, len - off);
+        if (n <= 0) {
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Returns connected+handshaken fd or kWsBad.
+ws_fd_t ws_test_connect(int port)
+{
+    ws_fd_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == kWsBad) {
+        return kWsBad;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        ws_test_close(fd);
+        return kWsBad;
+    }
+    const std::string hs = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                           "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n";
+    if (ws_test_send(fd, hs.data(), hs.size()) != static_cast<int>(hs.size())) {
+        ws_test_close(fd);
+        return kWsBad;
+    }
+    std::string resp;
+    char buf[512];
+    while (resp.find("\r\n\r\n") == std::string::npos && resp.size() < 8192) {
+        const int n = ws_test_recv(fd, buf, sizeof(buf));
+        if (n <= 0) {
+            ws_test_close(fd);
+            return kWsBad;
+        }
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    if (resp.find("101") == std::string::npos) {
+        ws_test_close(fd);
+        return kWsBad;
+    }
+    return fd;
+}
+
+// Client frames MUST be masked (RFC 6455 §5.3).
+bool ws_test_send_text(ws_fd_t fd, const std::string &payload)
+{
+    std::string frame;
+    frame.push_back(static_cast<char>(0x81));  // FIN + text
+    const size_t len = payload.size();
+    const uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
+    if (len < 126) {
+        frame.push_back(static_cast<char>(0x80 | len));
+    } else {
+        frame.push_back(static_cast<char>(0x80 | 126));
+        frame.push_back(static_cast<char>((len >> 8) & 0xFF));
+        frame.push_back(static_cast<char>(len & 0xFF));
+    }
+    frame.append(reinterpret_cast<const char *>(mask), 4);
+    for (size_t i = 0; i < len; ++i) {
+        frame.push_back(static_cast<char>(payload[i] ^ mask[i & 3]));
+    }
+    size_t off = 0;
+    while (off < frame.size()) {
+        const int n = ws_test_send(fd, frame.data() + off, frame.size() - off);
+        if (n <= 0) {
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Read one server frame (unmasked); appends payload, returns opcode or -1.
+int ws_test_recv_frame(ws_fd_t fd, std::string &payload)
+{
+    char hdr[2];
+    if (!ws_test_read_full(fd, hdr, 2)) {
+        return -1;
+    }
+    const uint8_t opcode = static_cast<uint8_t>(hdr[0] & 0x0F);
+    uint64_t len = static_cast<uint8_t>(hdr[1] & 0x7F);
+    if (len == 126) {
+        char ext[2];
+        if (!ws_test_read_full(fd, ext, 2)) {
+            return -1;
+        }
+        len = (static_cast<uint64_t>(static_cast<uint8_t>(ext[0])) << 8) |
+              static_cast<uint64_t>(static_cast<uint8_t>(ext[1]));
+    } else if (len == 127) {
+        char ext[8];
+        if (!ws_test_read_full(fd, ext, 8)) {
+            return -1;
+        }
+        len = 0;
+        for (int i = 0; i < 8; ++i) {
+            len = (len << 8) | static_cast<uint8_t>(ext[i]);
+        }
+    }
+    payload.assign(len, '\0');
+    if (len > 0 && !ws_test_read_full(fd, payload.data(), len)) {
+        return -1;
+    }
+    return static_cast<int>(opcode);
+}
+
 }  // namespace
+
+TEST(ServerTest, WebSocketStreaming)
+{
+#if defined(_WIN32)
+    WSADATA wsa;
+    ASSERT_EQ(WSAStartup(MAKEWORD(2, 2), &wsa), 0);
+#endif
+    int port = find_free_port();
+    int ws_port = find_free_port();
+    ASSERT_GT(port, 0);
+    ASSERT_GT(ws_port, 0);
+
+    serius::model::LLamaConfig config;
+    config.vocab_size = 100;
+    config.hidden_size = 64;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 4;
+    config.intermediate_size = 128;
+    config.num_hidden_layers = 1;
+    config.max_position_embeddings = 64;
+
+    serius::server::ServerConfig server_cfg;
+    server_cfg.port = static_cast<uint16_t>(port);
+    server_cfg.ws_port = static_cast<uint16_t>(ws_port);
+    serius::server::Server server(server_cfg);
+    server.set_model_name("llama-ws");
+    server.set_llama_model(std::make_unique<serius::model::LLaMAModel>(config),
+                           std::make_unique<serius::BPETokenizer>());
+
+    std::thread server_thread([&] { server.run(); });
+
+    httplib::Client probe("127.0.0.1", port);
+    wait_for_server(probe);
+
+    // Wait for the WS listener to accept (it starts inside run()).
+    ws_fd_t fd = kWsBad;
+    for (int i = 0; i < 50 && fd == kWsBad; ++i) {
+        fd = ws_test_connect(ws_port);
+        if (fd == kWsBad) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ASSERT_NE(fd, kWsBad) << "WS handshake failed";
+
+    const std::string req = nlohmann::json{
+        {"model", "llama-ws"},
+        {"messages", {{{"role", "user"}, {"content", "Hi"}}}} ,
+        {"max_tokens", 4}
+    }.dump();
+    ASSERT_TRUE(ws_test_send_text(fd, req));
+
+    std::string all;
+    std::string frame_payload;
+    for (int i = 0; i < 100; ++i) {
+        const int op = ws_test_recv_frame(fd, frame_payload);
+        ASSERT_GE(op, 0) << "connection closed early";
+        all += frame_payload;
+        if (all.find("[DONE]") != std::string::npos) {
+            break;
+        }
+    }
+    EXPECT_NE(all.find("data:"), std::string::npos);
+    EXPECT_NE(all.find("[DONE]"), std::string::npos);
+
+    ws_test_close(fd);
+    server.stop();
+    server_thread.join();
+}

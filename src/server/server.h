@@ -59,6 +59,11 @@ struct ServerConfig
     bool enable_guardrails = false;
     /// Case-insensitive substrings that trigger the guardrails.
     std::vector<std::string> guardrail_phrases;
+    /// Optional WebSocket listener (RFC 6455) for streaming chat.
+    /// Clients send one JSON request per text message (same fields as
+    /// /v1/chat/completions) and receive SSE payloads as WS text messages.
+    /// 0 = disabled.
+    uint16_t ws_port = 0;
 };
 
 /// A model loaded into the server's registry, keyed by name.
@@ -136,6 +141,14 @@ class Server
     void handle_health(const httplib::Request &req, httplib::Response &res);
     void handle_metrics(const httplib::Request &req, httplib::Response &res);
 
+    /// WebSocket listener loop (ws_port) and per-connection handler.
+    /// Implemented in server_ws.cpp; sockets are plain TCP, not httplib.
+    void ws_listener_loop();
+    void handle_ws_connection(int client_fd);
+    /// client_fd is the raw socket value widened to uintptr_t (SOCKET is
+    /// pointer-sized on Win64).
+    void handle_ws_request(uintptr_t client_fd, const std::string &body_str);
+
     /// Resolve a requested model name to a registry entry.
     /// Empty/"default-ish" names fall back to model_name_ then the first
     /// loaded model. Caller must hold inference_mutex_.
@@ -161,6 +174,10 @@ class Server
     /// httplib::Server so /health//metrics never queue behind inference.
     std::unique_ptr<httplib::Server> ops_server_;
     std::thread ops_thread_;
+    /// WebSocket listener state (ws_port): listen fd published for stop(),
+    /// accept loop on ws_thread_.
+    std::atomic<int> ws_listen_fd_{-1};
+    std::thread ws_thread_;
     /// Set by stop(); lets run() distinguish a user-requested shutdown
     /// from a transient listener failure worth retrying.
     std::atomic<bool> stop_requested_{false};
