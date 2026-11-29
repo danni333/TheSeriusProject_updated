@@ -203,8 +203,12 @@ public:
   8/8 test E2E verdi.
 
 **Rimasto:**
-- 1.5 Safety pipeline E2E: i guardrails non sono cablati nel path HTTP
-  del server.
+- ~~1.5 Safety pipeline E2E~~ — **fatto**: `ServerConfig::enable_guardrails`
+  + `guardrail_phrases` cablati in `/v1/chat/completions` e
+  `/v1/completions` (input match → 400 `content_filter`; output match →
+  refusal `[blocked by guardrails]` + `finish_reason=content_filter`,
+  solo path non-stream). CLI: `serius serve --guardrails
+  --guardrail-phrases "a,b"`. Test: `ServerTest.GuardrailsBlockInput`.
 - Recall semantico multi-turno ("Marco") e verifica "output contiene 4"
   per "2+2": asserzioni troppo fragili su un 135M Q4 — da rivalutare con
   un modello più capace o mock deterministici.
