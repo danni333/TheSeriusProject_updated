@@ -429,4 +429,52 @@ TEST(ServerTest, ConcurrentChatCompletions)
     server_thread.join();
 }
 
+TEST(ServerTest, GuardrailsBlockInput)
+{
+    int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::server::ServerConfig config;
+    config.port = static_cast<uint16_t>(port);
+    config.enable_guardrails = true;
+    config.guardrail_phrases = {"forbidden"};
+
+    // No model loaded: the fallback echo path still exercises the guardrail
+    // checks (input rejection happens before generation).
+    serius::server::Server server(config);
+    std::thread server_thread([&] { server.run(); });
+
+    httplib::Client client("127.0.0.1", port);
+    wait_for_server(client);
+
+    nlohmann::json bad = {
+        {"messages", {{{"role", "user"}, {"content", "say the forbidden word"}}}} ,
+        {"max_tokens", 4}
+    };
+    auto res_bad = client.Post("/v1/chat/completions", bad.dump(), "application/json");
+    ASSERT_TRUE(res_bad);
+    EXPECT_EQ(res_bad->status, 400);
+    EXPECT_NE(res_bad->body.find("guardrails"), std::string::npos);
+
+    // Case-insensitive: "FORBIDDEN" must also be blocked.
+    nlohmann::json bad2 = {
+        {"messages", {{{"role", "user"}, {"content", "FORBIDDEN fruit"}}}} ,
+        {"max_tokens", 4}
+    };
+    auto res_bad2 = client.Post("/v1/chat/completions", bad2.dump(), "application/json");
+    ASSERT_TRUE(res_bad2);
+    EXPECT_EQ(res_bad2->status, 400);
+
+    nlohmann::json ok = {
+        {"messages", {{{"role", "user"}, {"content", "hello there"}}}} ,
+        {"max_tokens", 4}
+    };
+    auto res_ok = client.Post("/v1/chat/completions", ok.dump(), "application/json");
+    ASSERT_TRUE(res_ok);
+    EXPECT_EQ(res_ok->status, 200);
+
+    server.stop();
+    server_thread.join();
+}
+
 }  // namespace

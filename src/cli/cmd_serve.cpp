@@ -91,6 +91,8 @@ int cmd_serve(int argc, char **argv)
     parser.add_flag({"gpu-layers", "", "Partial GPU offload: layers on GPU, rest CPU (-1 = auto)", true, "-1"});
     parser.add_flag({"ui", "", "Web UI directory (default 'ui')", true, ""});
     parser.add_flag({"health-port", "", "Dedicated port for /health and /metrics (0 = disabled)", true, "0"});
+    parser.add_flag({"guardrails", "", "Enable phrase-based input/output guardrails", false, ""});
+    parser.add_flag({"guardrail-phrases", "", "Comma-separated phrases that trigger guardrails", true, ""});
 
     if (!parser.parse(argc, argv)) {
         std::cerr << "Error: " << parser.error() << "\n";
@@ -164,6 +166,26 @@ int cmd_serve(int argc, char **argv)
     config.default_top_p = parser.get_float("top-p", defaults::kTopP);
     config.ui_dir = resolve_ui_dir(parser.get("ui"));
     config.health_port = static_cast<uint16_t>(parser.get_int("health-port", 0));
+    config.enable_guardrails = parser.has("guardrails");
+    {
+        const std::string phrases = parser.get("guardrail-phrases");
+        size_t pos = 0;
+        while (pos <= phrases.size()) {
+            const size_t comma = phrases.find(',', pos);
+            const std::string phrase = phrases.substr(pos, comma == std::string::npos ? std::string::npos
+                                                                                      : comma - pos);
+            if (!phrase.empty()) {
+                config.guardrail_phrases.push_back(phrase);
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+    }
+    if (config.enable_guardrails) {
+        std::cout << "[Serius] Guardrails enabled (" << config.guardrail_phrases.size() << " phrases)\n";
+    }
     if (gpu == "cpu") {
         config.gpu_mode = server::ServerConfig::GpuMode::kCpu;
         std::cout << "[Serius] CPU inference (--gpu cpu)\n";

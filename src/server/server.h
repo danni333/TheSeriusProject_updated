@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../common/defaults.h"
+#include "../safety/guardrails.h"
 #include "../tokenizer/bpe.h"
 
 namespace serius {
@@ -52,6 +53,12 @@ struct ServerConfig
     /// Partial GPU offload (--gpu-layers N): leading N blocks on GPU, rest
     /// CPU. <= 0 disables; >= layer count falls back to the full offload.
     int gpu_layers = -1;
+    /// Enable phrase-based guardrails on /v1/chat/completions: user input
+    /// matching a phrase is rejected with 400; model output matching a
+    /// phrase is replaced with a refusal (non-streaming path only).
+    bool enable_guardrails = false;
+    /// Case-insensitive substrings that trigger the guardrails.
+    std::vector<std::string> guardrail_phrases;
 };
 
 /// A model loaded into the server's registry, keyed by name.
@@ -166,6 +173,9 @@ class Server
     /// Registry name of the most recent successful load_model() call.
     std::string last_loaded_name_;
     std::unique_ptr<InferenceMetrics> metrics_;
+    /// Phrase blocklist applied to chat inputs/outputs when
+    /// ServerConfig::enable_guardrails is set.
+    safety::Guardrails guardrails_;
     /// Serializes load_model() calls among themselves; the slow weight
     /// loading runs WITHOUT inference_mutex_ so inference keeps serving
     /// other models while a GGUF loads. Only the registry insert takes

@@ -224,6 +224,11 @@ Server::Server(const ServerConfig &config)
       model_type_(config.model_type),
       metrics_(std::make_unique<InferenceMetrics>())
 {
+    if (config_.enable_guardrails) {
+        for (const auto &phrase : config_.guardrail_phrases) {
+            guardrails_.add_blocklist_phrase(phrase);
+        }
+    }
     if (!config_.model_path.empty()) {
         load_model(config_.model_path, config_.model_type, config_.model_name);
     }
@@ -975,11 +980,58 @@ void Server::setup_routes()
         }
 
         const std::string prompt = build_chat_prompt(body, is_chatml);
+
+        // Guardrails: reject requests whose user-supplied text matches a
+        // blocklisted phrase. Checked on the raw message contents (not the
+        // rendered prompt) so ChatML markers can't mask a trigger.
+        if (config_.enable_guardrails) {
+            std::string user_text = prompt_field;
+            if (messages.is_array()) {
+                for (const auto &m : messages) {
+                    if (!m.is_object()) {
+                        continue;
+                    }
+                    const auto c = m.value("content", nlohmann::json());
+                    if (c.is_string()) {
+                        user_text += '\n';
+                        user_text += c.get<std::string>();
+                    }
+                }
+            }
+            if (!guardrails_.check_response(user_text)) {
+                res.status = 400;
+                res.set_content(
+                    nlohmann::json{{"error",
+                                    {{"message", "request blocked by guardrails"},
+                                     {"type", "content_filter"}}}}
+                        .dump(),
+                    "application/json");
+                return;
+            }
+        }
+
         if (!std::isfinite(temp) || !std::isfinite(top_p)) {
             res.status = 400;
             res.set_content("{\"error\":{\"message\":\"temperature/top_p must be finite\"}}", "application/json");
             return;
         }
+        if (frequency_penalty < -2.0f || frequency_penalty > 2.0f || presence_penalty < -2.0f ||
+            presence_penalty > 2.0f) {
+            res.status = 400;
+            res.set_content(
+                "{\"error\":{\"message\":\"frequency_penalty/presence_penalty must be in [-2, 2]\"}}",
+                "application/json");
+            return;
+        }
+        if (top_logprobs_raw < 0 || top_logprobs_raw > 20 ||
+            (top_logprobs_raw > 0 && !want_logprobs)) {
+            res.status = 400;
+            res.set_content(
+                "{\"error\":{\"message\":\"top_logprobs must be in [0, 20] and requires logprobs:true\"}}",
+                "application/json");
+            return;
+        }
+        const int top_logprobs = want_logprobs ? top_logprobs_raw : -1;
         const size_t max_new = max_new_capped;
         // Reject prompts that exceed the model's context window: without this
         // guard a huge prompt grows the KV cache (and prefill time) without
@@ -1072,6 +1124,13 @@ void Server::setup_routes()
 
         auto t_end = std::chrono::steady_clock::now();
         metrics_->on_request_end(std::chrono::duration<float>(t_end - t_start).count());
+
+        // Output-side guardrail: replace blocked completions with a refusal.
+        // Streaming responses are not filtered (chunks are already flushed).
+        if (config_.enable_guardrails && !guardrails_.check_response(gen_res.text)) {
+            gen_res.text = "[blocked by guardrails]";
+            gen_res.finish_reason = "content_filter";
+        }
 
         const auto created = static_cast<int64_t>(
             std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -1212,6 +1271,13 @@ void Server::setup_routes()
 
         auto t_end = std::chrono::steady_clock::now();
         metrics_->on_request_end(std::chrono::duration<float>(t_end - t_start).count());
+
+        // Output-side guardrail: replace blocked completions with a refusal.
+        // Streaming responses are not filtered (chunks are already flushed).
+        if (config_.enable_guardrails && !guardrails_.check_response(gen_res.text)) {
+            gen_res.text = "[blocked by guardrails]";
+            gen_res.finish_reason = "content_filter";
+        }
 
         const auto created = static_cast<int64_t>(
             std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
