@@ -239,3 +239,27 @@ for metric in ['decode_tps', 'prefill_tps', 'ttft_ms']:
 | `test_bench_throughput` | Throughput scala linearmente con batch size |
 | `test_perf_regression` | CI blocca merge su regressione > 5% |
 | `test_comparison` | Script confronto genera Markdown valido |
+
+---
+
+## Stato avanzamento
+
+**Fatto e verificato:**
+
+- `serius bench` (latency/throughput/memory, `-f json`) usato per la
+  baseline: `perf/baseline.json` aggiornato il 2026-11-29 con
+  SmolLM2-135M Q4_0 su RTX 3060 Laptop (decode 483 tok/s, TTFT 40 ms).
+- `scripts/compare_benchmarks.py` + `scripts/check_perf_regression.py`:
+  verificato end-to-end — il gate confronta `serius bench -f json` con la
+  baseline e fallisce oltre la soglia (testato: "OK: 8 metrics within 5%").
+- Confronto diretto con llama.cpp/llama-bench **misurato** e documentato
+  in `BENCHMARKS.md`: decode GPU pari o superiore (1.15-1.27x sul 135M/0.5B,
+  parità sul 1.5B); prefill 0.27-0.37x; CPU quant GEMV 0.26x.
+
+**Rimasto (opzionale):**
+
+- Workflow CI dedicato (`perf.yml`): serve un runner con GPU o una
+  baseline CPU stabile; le misure GPU in CI sono rumorose.
+- Throughput benchmark: carica un'istanza modello per utente simulato —
+  i numeri aggregati riflettono serializzazione su `inference_mutex_`
+  e non batching (vedi Fase 55 per il tetto di concorrenza reale).

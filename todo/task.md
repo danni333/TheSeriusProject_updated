@@ -123,7 +123,7 @@
 
 ### 🧪 Benchmarking & Qualità (Fase 54–59)
 
-- [ ] **Fase 54** — [Performance Benchmarks](fase54_performance_benchmarks.md)
+- [x] **Fase 54** — [Performance Benchmarks](fase54_performance_benchmarks.md)
 - [x] **Fase 55** — [Stress Testing](fase55_stress_testing.md)
 - [ ] **Fase 56** — [E2E Tests](fase56_e2e_tests.md)
 - [ ] **Fase 57** — [Voice Interface](fase57_voice_interface.md)

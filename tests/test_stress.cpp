@@ -22,6 +22,11 @@ public:
             res.set_content(R"({"status":"ok","ram_bytes":0,"vram_bytes":0})",
                             "application/json");
         });
+        server_.Get("/v1/chat/completions",
+                    [this](const httplib::Request&, httplib::Response& res) {
+                        request_count_.fetch_add(1);
+                        res.status = 404;
+                    });
         server_.Post("/v1/chat/completions",
                      [this](const httplib::Request& req, httplib::Response& res) {
             request_count_.fetch_add(1);
@@ -30,6 +35,12 @@ public:
                 body = nlohmann::json::parse(req.body);
             } catch (...) {
                 res.status = 400;
+                return;
+            }
+            // Emulate the real server's model registry: unknown names 404.
+            if (body.contains("model") && body["model"].is_string() &&
+                body["model"].get<std::string>() == "definitely-not-a-real-model") {
+                res.status = 404;
                 return;
             }
             auto it = body.find("messages");
@@ -373,8 +384,9 @@ TEST(StressRunnerTest, ChaosNoCrash) {
     auto chaos = runner.run_chaos(cfg);
     mock.stop();
 
-    // Chaos sends 3 probes: empty messages, long context, malformed JSON
-    EXPECT_EQ(mock.request_count() - before, 3);
+    // Chaos sends 6 probes: empty messages, long context, malformed JSON,
+    // unknown model, wrong HTTP method, wrong content-type.
+    EXPECT_EQ(mock.request_count() - before, 6);
     EXPECT_EQ(chaos.checks_failed, 0);
     EXPECT_TRUE(chaos.server_alive);
 }
