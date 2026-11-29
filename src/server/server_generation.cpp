@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
+#include <queue>
 #include <random>
 
 #include "server_internal.h"
@@ -132,6 +134,71 @@ std::string utf8_stream_flush(std::string &pending)
     return sanitize_utf8(pending);
 }
 
+/// Bounded variant of utf8_stream_emit: emits complete UTF-8 characters only
+/// while they fit within the first `max_bytes` of `pending`. Used by the
+/// stop-sequence holdback so a potential stop match is never partially sent.
+std::string utf8_stream_emit_n(std::string &pending, size_t max_bytes)
+{
+    std::string out;
+    size_t i = 0;
+    while (i < pending.size() && i < max_bytes) {
+        const int l = utf8_seq_len(pending.data() + i, pending.size() - i);
+        if (l <= 0) {
+            break;
+        }
+        if (i + static_cast<size_t>(l) > max_bytes) {
+            break;
+        }
+        out.append(pending, i, static_cast<size_t>(l));
+        i += static_cast<size_t>(l);
+    }
+    pending.erase(0, i);
+    return out;
+}
+
+/// Byte offset of the earliest stop-sequence match in `text`, or npos.
+/// Empty sequences are ignored (OpenAI treats "" as no stop).
+size_t find_stop_seq(const std::string &text, const std::vector<std::string> &stops)
+{
+    size_t best = std::string::npos;
+    for (const auto &s : stops) {
+        if (s.empty()) {
+            continue;
+        }
+        const size_t p = text.find(s);
+        if (p != std::string::npos && p < best) {
+            best = p;
+        }
+    }
+    return best;
+}
+
+/// Parse the OpenAI "stop" field: string or array of strings.
+std::vector<std::string> parse_stop_field(const nlohmann::json &body, bool &types_ok)
+{
+    std::vector<std::string> out;
+    const auto it = body.find("stop");
+    if (it == body.end() || it->is_null()) {
+        return out;
+    }
+    if (it->is_string()) {
+        out.push_back(it->get<std::string>());
+        return out;
+    }
+    if (it->is_array()) {
+        for (const auto &v : *it) {
+            if (!v.is_string()) {
+                types_ok = false;
+                return {};
+            }
+            out.push_back(v.get<std::string>());
+        }
+        return out;
+    }
+    types_ok = false;
+    return {};
+}
+
 std::string extract_user_prompt(const nlohmann::json &body)
 {
     const auto messages = body.value("messages", nlohmann::json::array());
@@ -202,6 +269,133 @@ std::string message_text(const nlohmann::json &msg)
 bool is_stop_token(const BPETokenizer &tokenizer, int next_id, const std::string &tok_str)
 {
     return next_id == static_cast<int>(tokenizer.eos_id()) || tok_str == "<|im_end|>";
+}
+
+/// OpenAI frequency/presence penalty applied in place to the last logits
+/// row: subtract `freq * count` plus `presence` once per token that already
+/// appears in the text so far (prompt + generated). Positive values
+/// discourage repetition; negative encourage it.
+void apply_openai_penalties(core::Tensor &logits, const std::vector<float> &counts, float frequency_penalty,
+                            float presence_penalty)
+{
+    const size_t vocab = logits.shape().back();
+    const size_t rows = logits.size() / vocab;
+    float *d = logits.data();
+    float *row = d + (rows - 1) * vocab;
+    const size_t n = std::min(vocab, counts.size());
+    for (size_t i = 0; i < n; ++i) {
+        const float c = counts[i];
+        if (c > 0.0f) {
+            row[i] -= frequency_penalty * c + presence_penalty;
+        }
+    }
+}
+
+/// Sample the next token honoring penalties: when any penalty is active the
+/// logits must come to the host anyway (GPU candidate sampling only sees raw
+/// logits), so penalties are applied on CPU before sampler.sample().
+int sample_next_token(const infer::Sampler &sampler, core::Tensor &logits, const std::vector<float> *counts,
+                      float frequency_penalty, float presence_penalty)
+{
+    if (counts != nullptr) {
+        apply_openai_penalties(logits, *counts, frequency_penalty, presence_penalty);
+        return sampler.sample(logits);
+    }
+    int id = 0;
+    if (!infer::sample_gpu_candidates(logits, 0, sampler, id)) {
+        id = sampler.sample(logits);
+    }
+    return id;
+}
+
+/// Logprob of `chosen` under the temperature-scaled softmax of the last
+/// logits row, plus the `top_k` most likely tokens. `logits` must already
+/// carry any sampling penalties (they are applied in place upstream). The
+/// distribution is the full-vocab softmax — top_k/top_p truncation of the
+/// sampler is not reflected (documented approximation, matches what most
+/// OpenAI-compatible servers report).
+TokenLogprob make_logprob_entry(const core::Tensor &logits, int chosen, int top_k, float temperature,
+                                BPETokenizer &tokenizer)
+{
+    TokenLogprob e;
+    const size_t vocab = logits.shape().back();
+    const size_t rows = logits.size() / vocab;
+    const float *row = logits.data() + (rows - 1) * vocab;
+    const float inv_t = temperature > 0.0f ? 1.0f / temperature : 1.0f;
+
+    float mx = -INFINITY;
+    for (size_t i = 0; i < vocab; ++i) {
+        mx = std::max(mx, row[i] * inv_t);
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < vocab; ++i) {
+        sum += std::exp(static_cast<double>(row[i] * inv_t) - mx);
+    }
+    const float lse = mx + static_cast<float>(std::log(sum));
+
+    auto decode_bytes = [&](int id) {
+        std::string s = tokenizer.decode({static_cast<TokenId>(id)});
+        std::vector<int> b;
+        b.reserve(s.size());
+        for (unsigned char c : s) {
+            b.push_back(static_cast<int>(c));
+        }
+        return std::make_pair(std::move(s), std::move(b));
+    };
+
+    if (chosen >= 0 && static_cast<size_t>(chosen) < vocab) {
+        e.logprob = row[chosen] * inv_t - lse;
+        auto [s, b] = decode_bytes(chosen);
+        e.token = std::move(s);
+        e.bytes = std::move(b);
+    }
+
+    if (top_k > 0) {
+        // Min-heap of (scaled_logit, idx): keeps the top_k best seen so far.
+        using Item = std::pair<float, int>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> heap;
+        for (size_t i = 0; i < vocab; ++i) {
+            const float v = row[i] * inv_t;
+            if (static_cast<int>(heap.size()) < top_k) {
+                heap.emplace(v, static_cast<int>(i));
+            }
+            else if (v > heap.top().first) {
+                heap.pop();
+                heap.emplace(v, static_cast<int>(i));
+            }
+        }
+        std::vector<Item> top;
+        top.reserve(heap.size());
+        while (!heap.empty()) {
+            top.push_back(heap.top());
+            heap.pop();
+        }
+        std::sort(top.begin(), top.end(), [](const Item &a, const Item &b) { return a.first > b.first; });
+        e.top_logprobs.reserve(top.size());
+        for (const auto &[v, idx] : top) {
+            TokenLogprobAlt alt;
+            alt.logprob = v - lse;
+            auto [s, b] = decode_bytes(idx);
+            alt.token = std::move(s);
+            alt.bytes = std::move(b);
+            e.top_logprobs.push_back(std::move(alt));
+        }
+    }
+    return e;
+}
+
+/// OpenAI `logprobs.content[]` item: {token, bytes, logprob, top_logprobs}.
+nlohmann::json logprob_entry_to_json(const TokenLogprob &e)
+{
+    nlohmann::json j = {{"token", e.token}, {"bytes", e.bytes}, {"logprob", e.logprob}};
+    if (!e.top_logprobs.empty()) {
+        nlohmann::json top = nlohmann::json::array();
+        for (const auto &alt : e.top_logprobs) {
+            top.push_back({{"token", alt.token}, {"bytes", alt.bytes}, {"logprob", alt.logprob}});
+        }
+        j["top_logprobs"] = std::move(top);
+    }
+    return j;
 }
 
 size_t common_prefix_len(const std::vector<TokenId> &a, const std::vector<TokenId> &b)
@@ -333,7 +527,9 @@ std::string build_chat_prompt(const nlohmann::json &body, bool chatml)
 
 GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const std::string &prompt,
                                 size_t max_new_tokens, const infer::Sampler &sampler, infer::KVCache &cache,
-                                InferenceMetrics *metrics, std::vector<TokenId> *kv_ids, bool prepend_bos)
+                                InferenceMetrics *metrics, std::vector<TokenId> *kv_ids, bool prepend_bos,
+                                const std::vector<std::string> &stop, float frequency_penalty,
+                                float presence_penalty, int top_logprobs)
 {
     GenerationResult res;
     std::vector<TokenId> ids = tokenizer.encode(prompt);
@@ -347,11 +543,28 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
     core::Tensor logits = prefill_llama(model, ids, cache, kv_ids);
     const size_t vocab_size = logits.shape().back();
 
-    int next_id = 0;
-    if (!infer::sample_gpu_candidates(logits, 0, sampler, next_id)) {
-        next_id = sampler.sample(logits);
+    const bool penalties_on = frequency_penalty != 0.0f || presence_penalty != 0.0f;
+    std::vector<float> tok_counts;
+    if (penalties_on) {
+        tok_counts.assign(vocab_size, 0.0f);
+        for (TokenId id : ids) {
+            if (id >= 0 && static_cast<size_t>(id) < vocab_size) {
+                tok_counts[static_cast<size_t>(id)] += 1.0f;
+            }
+        }
     }
+    const std::vector<float> *counts_ptr = penalties_on ? &tok_counts : nullptr;
+    const bool want_logprobs = top_logprobs >= 0;
+
+    int next_id = sample_next_token(sampler, logits, counts_ptr, frequency_penalty, presence_penalty);
+    // Logits that produced next_id, kept for the logprob entry once the
+    // token is accepted into the output (stop tokens get no entry).
+    core::Tensor cur_logits = std::move(logits);
     bool stopped = false;
+    size_t max_stop_len = 0;
+    for (const auto &s : stop) {
+        max_stop_len = std::max(max_stop_len, s.size());
+    }
     for (size_t gen = 0; gen < max_new_tokens; ++gen) {
         std::string tok_str = tokenizer.decode({static_cast<TokenId>(next_id)});
         if (is_stop_token(tokenizer, next_id, tok_str)) {
@@ -360,8 +573,25 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
         }
         res.text += tok_str;
         ++res.completion_tokens;
+        if (want_logprobs) {
+            res.logprobs.push_back(
+                make_logprob_entry(cur_logits, next_id, top_logprobs, sampler.temperature(), tokenizer));
+        }
         if (metrics) {
             metrics->on_token_generated(0.0f);
+        }
+        if (max_stop_len > 0) {
+            // A match must end inside the just-appended token (earlier text
+            // was already checked), so only the last tok_str+max_stop_len
+            // bytes can contain a new match — avoids O(n²) rescans.
+            const size_t win = std::min(res.text.size(), tok_str.size() + max_stop_len);
+            const size_t woff = res.text.size() - win;
+            const size_t sp = find_stop_seq(res.text.substr(woff), stop);
+            if (sp != std::string::npos) {
+                res.text.resize(woff + sp);
+                stopped = true;
+                break;
+            }
         }
 
         if (gen + 1 == max_new_tokens) {
@@ -370,10 +600,12 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
 
         size_t pos = ids.size();
         ids.push_back(static_cast<TokenId>(next_id));
-        core::Tensor next_logits = infer::llama_forward_single_token(model, next_id, pos, &cache);
-        if (!infer::sample_gpu_candidates(next_logits, 0, sampler, next_id)) {
-            next_id = sampler.sample(next_logits);
+        if (penalties_on && next_id >= 0 && static_cast<size_t>(next_id) < vocab_size) {
+            tok_counts[static_cast<size_t>(next_id)] += 1.0f;
         }
+        core::Tensor next_logits = infer::llama_forward_single_token(model, next_id, pos, &cache);
+        next_id = sample_next_token(sampler, next_logits, counts_ptr, frequency_penalty, presence_penalty);
+        cur_logits = std::move(next_logits);
     }
     if (!stopped) {
         res.finish_reason = "length";
@@ -389,7 +621,9 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
 void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const std::string &prompt,
                   size_t max_new_tokens, const infer::Sampler &sampler, infer::KVCache &cache,
                   const std::string &req_id, const std::string &model_name, httplib::DataSink &sink,
-                  InferenceMetrics *metrics, std::vector<TokenId> *kv_ids, bool prepend_bos)
+                  InferenceMetrics *metrics, std::vector<TokenId> *kv_ids, bool prepend_bos,
+                  const std::vector<std::string> &stop, bool include_usage, float frequency_penalty,
+                  float presence_penalty, int top_logprobs)
 {
     std::vector<TokenId> ids = tokenizer.encode(prompt);
     if (prepend_bos && (ids.empty() || ids[0] != tokenizer.bos_id())) {
@@ -408,14 +642,71 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
     std::string intro_str = "data: " + intro.dump() + "\n\n";
     sink.write(intro_str.data(), intro_str.size());
 
+    const size_t prompt_tokens = ids.size();
     core::Tensor logits = prefill_llama(model, ids, cache, kv_ids);
+    const size_t vocab_size = logits.shape().back();
 
-    int next_id = 0;
-    if (!infer::sample_gpu_candidates(logits, 0, sampler, next_id)) {
-        next_id = sampler.sample(logits);
+    const bool penalties_on = frequency_penalty != 0.0f || presence_penalty != 0.0f;
+    std::vector<float> tok_counts;
+    if (penalties_on) {
+        tok_counts.assign(vocab_size, 0.0f);
+        for (TokenId id : ids) {
+            if (id >= 0 && static_cast<size_t>(id) < vocab_size) {
+                tok_counts[static_cast<size_t>(id)] += 1.0f;
+            }
+        }
+    }
+    const std::vector<float> *counts_ptr = penalties_on ? &tok_counts : nullptr;
+    const bool want_logprobs = top_logprobs >= 0;
+
+    int next_id = sample_next_token(sampler, logits, counts_ptr, frequency_penalty, presence_penalty);
+    core::Tensor cur_logits = std::move(logits);
+    // Logprob entries queue in token order; each is attached to the SSE
+    // chunk that emits the tail of its token text (emit is a byte-prefix
+    // of `pending`, which is the concatenation of the queued tok_strs).
+    std::deque<std::pair<std::string, TokenLogprob>> lp_pending;
+    auto drain_logprobs = [&lp_pending](size_t emitted_bytes) {
+        nlohmann::json arr = nlohmann::json::array();
+        size_t covered = 0;
+        while (!lp_pending.empty() && covered + lp_pending.front().first.size() <= emitted_bytes) {
+            covered += lp_pending.front().first.size();
+            arr.push_back(logprob_entry_to_json(lp_pending.front().second));
+            lp_pending.pop_front();
+        }
+        return arr;
+    };
+    auto send_delta = [&](const std::string &text) {
+        if (text.empty()) {
+            return;
+        }
+        nlohmann::json choice = {
+            {"index", 0}, {"delta", {{"content", text}}}, {"finish_reason", nullptr}};
+        if (want_logprobs) {
+            nlohmann::json arr = drain_logprobs(text.size());
+            if (!arr.empty()) {
+                choice["logprobs"] = {{"content", std::move(arr)}};
+            }
+        }
+        nlohmann::json chunk = {
+            {"id", req_id},
+            {"object", "chat.completion.chunk"},
+            {"created", created},
+            {"model", model_name},
+            {"choices", {choice}}};
+        std::string chunk_str = "data: " + chunk.dump() + "\n\n";
+        sink.write(chunk_str.data(), chunk_str.size());
+    };
+
+    // Stop-sequence holdback: never emit the last `holdback` bytes of
+    // generated text while stop is active, so a match can never be partially
+    // sent before it is detected.
+    size_t holdback = 0;
+    for (const auto &s : stop) {
+        holdback = std::max(holdback, s.size());
     }
 
     std::string pending;
+    size_t completion_tokens = 0;
     bool stopped = false;
     for (size_t gen = 0; gen < max_new_tokens; ++gen) {
         if (sink.is_writable && !sink.is_writable()) {
@@ -432,17 +723,36 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
         }
 
         pending += tok_str;
-        std::string emit = utf8_stream_emit(pending);
-        if (!emit.empty()) {
-            nlohmann::json chunk = {
-                {"id", req_id},
-                {"object", "chat.completion.chunk"},
-                {"created", created},
-                {"model", model_name},
-                {"choices", {{{"index", 0}, {"delta", {{"content", emit}}}, {"finish_reason", nullptr}}}}};
-            std::string chunk_str = "data: " + chunk.dump() + "\n\n";
-            sink.write(chunk_str.data(), chunk_str.size());
+        ++completion_tokens;
+        if (want_logprobs) {
+            lp_pending.emplace_back(
+                tok_str, make_logprob_entry(cur_logits, next_id, top_logprobs, sampler.temperature(), tokenizer));
         }
+        std::string emit;
+        if (stop.empty()) {
+            emit = utf8_stream_emit(pending);
+        } else {
+            const size_t sp = find_stop_seq(pending, stop);
+            if (sp != std::string::npos) {
+                pending.resize(sp);  // drop the match and everything after it
+                stopped = true;
+                // Drop logprob entries whose token text was truncated away;
+                // keep only entries fully inside the kept prefix.
+                size_t kept = 0;
+                auto it = lp_pending.begin();
+                while (it != lp_pending.end() && kept + it->first.size() <= sp) {
+                    kept += it->first.size();
+                    ++it;
+                }
+                lp_pending.erase(it, lp_pending.end());
+                emit = utf8_stream_emit(pending);
+                send_delta(emit);
+                break;
+            }
+            const size_t emit_limit = pending.size() > holdback ? pending.size() - holdback : 0;
+            emit = utf8_stream_emit_n(pending, emit_limit);
+        }
+        send_delta(emit);
 
         if (gen + 1 == max_new_tokens) {
             break;
@@ -450,23 +760,16 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
 
         size_t pos = ids.size();
         ids.push_back(static_cast<TokenId>(next_id));
-        core::Tensor next_logits = infer::llama_forward_single_token(model, next_id, pos, &cache);
-        if (!infer::sample_gpu_candidates(next_logits, 0, sampler, next_id)) {
-            next_id = sampler.sample(next_logits);
+        if (penalties_on && next_id >= 0 && static_cast<size_t>(next_id) < vocab_size) {
+            tok_counts[static_cast<size_t>(next_id)] += 1.0f;
         }
+        core::Tensor next_logits = infer::llama_forward_single_token(model, next_id, pos, &cache);
+        next_id = sample_next_token(sampler, next_logits, counts_ptr, frequency_penalty, presence_penalty);
+        cur_logits = std::move(next_logits);
     }
 
     const std::string tail = utf8_stream_flush(pending);
-    if (!tail.empty()) {
-        nlohmann::json tail_chunk = {
-            {"id", req_id},
-            {"object", "chat.completion.chunk"},
-            {"created", created},
-            {"model", model_name},
-            {"choices", {{{"index", 0}, {"delta", {{"content", tail}}}, {"finish_reason", nullptr}}}}};
-        std::string tail_str = "data: " + tail_chunk.dump() + "\n\n";
-        sink.write(tail_str.data(), tail_str.size());
-    }
+    send_delta(tail);
 
     const char *finish = stopped ? "stop" : "length";
     nlohmann::json stop_chunk = {
@@ -477,6 +780,21 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
         {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish}}}}};
     std::string stop_str = "data: " + stop_chunk.dump() + "\n\n";
     sink.write(stop_str.data(), stop_str.size());
+
+    if (include_usage) {
+        nlohmann::json usage_chunk = {
+            {"id", req_id},
+            {"object", "chat.completion.chunk"},
+            {"created", created},
+            {"model", model_name},
+            {"choices", nlohmann::json::array()},
+            {"usage",
+             {{"prompt_tokens", prompt_tokens},
+              {"completion_tokens", completion_tokens},
+              {"total_tokens", prompt_tokens + completion_tokens}}}};
+        std::string usage_str = "data: " + usage_chunk.dump() + "\n\n";
+        sink.write(usage_str.data(), usage_str.size());
+    }
 
     const std::string done_str = "data: [DONE]\n\n";
     sink.write(done_str.data(), done_str.size());

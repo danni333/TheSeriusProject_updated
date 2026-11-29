@@ -191,7 +191,10 @@ LatencyResult bench_decode(const BenchModel &bm, const std::string &prompt, int 
     const double prefill_s = std::chrono::duration<double>(t_prefill1 - t_prefill0).count();
     result.prefill_tps = prefill_s > 0.0 ? result.prompt_tokens / static_cast<float>(prefill_s) : 0.0f;
 
-    int next_id = sampler.sample(logits);
+    int next_id = 0;
+    if (!infer::sample_gpu_candidates(logits, 0, sampler, next_id)) {
+        next_id = sampler.sample(logits);
+    }
     size_t pos = tokens.size();
     double decode_s = 0.0;
 
@@ -210,7 +213,9 @@ LatencyResult bench_decode(const BenchModel &bm, const std::string &prompt, int 
         }
         decode_s += std::chrono::duration<double>(t1 - t0).count();
         ++pos;
-        next_id = sampler.sample(logits);
+        if (!infer::sample_gpu_candidates(logits, 0, sampler, next_id)) {
+            next_id = sampler.sample(logits);
+        }
     }
 
     result.decode_tps = decode_s > 0.0 ? static_cast<float>(result.generated_tokens / decode_s) : 0.0f;

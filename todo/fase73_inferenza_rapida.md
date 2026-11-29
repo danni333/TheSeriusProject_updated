@@ -339,3 +339,197 @@ ATTUALE (120→240) serve efficienza quasi perfetta: realistico è
 ### Note
 - La KV fp16 scala ancora meglio con contesti lunghi (KV bytes dimezzati)
 - llm head resta l'ultimo grosso stream (16MB/token)
+
+## Esito Fase 73e+ — gap verso llama.cpp: ANALISI FINALE (2026-11-27)
+
+**Profilo decode (SERIUS_PROF, Qwen2.5-0.5B Q4_K_M CPU)**:
+- GEMV = ~94% del forward (qkv+o+gateup+down+lm); attention ~3.5ms/tok;
+  sezioni seriali ~6% → il loop persistente (fase73e) dava solo parità,
+  confermato: MSVC OMP è già ~1.6µs/region e ACTIVE policy tiene gli
+  spin-wait attivi tra regioni consecutive.
+- lm_head ~20-25% del forward (Q6_K→Q4_1 packed, già su matvec_q).
+- K=896 non multiplo di 256 → Q4_K→Q4_1 a load (q4_k_to_q41); K=4864
+  resta Q4_K nativo. Nessun cliff nascosto.
+
+**Banda (bench_matvec_quant, casi cold-DRAM aggiunti: peso > L3)**:
+- memcpy ceiling ~14.5 GB/s; GEMV cold best ~10-16 GB/s, med ~8-10.
+- Scaling 1T→8T ~3.3x: da 1 thread ~3GB/s (latency-bound) → 8 thread
+  ~satura il canale. Kernel a ~65-100% del tetto misurato = stessa
+  classe di efficienza di llama.cpp (~55-65% peak).
+
+**Verdetto**: su questa macchina (i9-11900H, DDR4) il decode è
+DRAM-bound e i kernel sono già vicini al muro pratico. Il gap tok/s
+vs llama.cpp NON è recuperabile con micro-ottimizzazioni GEMV —
+resterebbe solo: KV Q8_0 (contesti lunghi), modelli con misti quant
+diversi, o hardware con più banda. Le misure e il codice SpinPool
+restano dietro SERIUS_SPINPOOL=1 (default OFF, parità misurata).
+
+## Esito Fase 73f — CONFRONTO DIRETTO llama.cpp: GAP REALE 1.57x (2026-11-27)
+
+**Metodologia**: stesso modello (Qwen2.5-3B-Instruct Q8_0), stessa macchina,
+stesso momento, stessi 8 thread. llama.cpp = llama-server 2.41.0 build
+AVX2-only (LM Studio backend, `-ngl 0`), vs `serius generate --gpu cpu`.
+
+| Motore | tok/s decode | GB/s effettivi (~3.5GB/token) |
+|---|---|---|
+| **llama.cpp AVX2** | **3.02** | ~10.6 |
+| **Serius (AVX-512+VNNI)** | **1.92** | ~6.5 |
+
+**Il gap è reale: 1.57x.** E il paradosso è che llama.cpp usa AVX2 mentre
+noi abbiamo AVX-512 + VNNI — i nostri kernel NON sono più veloci.
+
+### Ipotesi testate e SCARTATE (misurato, non opinato)
+
+- **SpinPool persistente** (fase73e): parità esatta (29.4-30.2 vs
+  29.5-30.4 tok/s su 0.5B). MSVC OMP è già veloce; default OMP resta.
+- **AVX-512 downclock license**: SERIUS_NO_AVX512=1 → 1.91 vs 1.92
+  tok/s — scagionato.
+- **Int-dot vs fp path**: int-dot +4% (1.92 vs 1.85) — tenuto, ma non
+  è lui il collo.
+- **K=896 non-multiplo-256**: Q4_K→Q4_1 a load, già gestito.
+- **lm_head denso**: no, usa matvec_q packed.
+
+### Dove sta il gap (SERIUS_PROF sul 3B, ~394ms/tok)
+
+- gate_up GEMV: 208ms/tok (~53%) — 8.3 GB/s
+- down GEMV: 110ms/tok (~28%) — 7.8 GB/s
+- qkv+o: ~49ms — 6.5-7 GB/s
+- attention+seriale: ~55ms (~14%)
+- lm_head: ~22ms
+
+**Tutti i GEMV cold si fermano a ~8-9 GB/s** (riprodotto in isolamento
+nel bench, forme esatte del 3B) mentre memcpy ceiling misura 10-14.5
+GB/s (variabile per termica). llama.cpp sostiene ~10.6 GB/s → loro
+catturano ~80% del muro, noi ~60-70%.
+
+### Diagnosi severa
+
+Il collo NON è la sincronizzazione (fase73e lo ha dimostrato), non la
+quantizzazione, non AVX-512. È **l'efficienza di streaming dei kernel
+GEMV**: memcpy sequenziale tiene ~13GB/s, i nostri row-kernel ~9 —
+la differenza è memoria in volo (MLP): i kernel ggml sono scritti per
+mantenere più miss DRAM outstanding per thread (unroll multiplo,
+software pipelining), i nostri processano ~68B/iterazione con
+dipendenze più strette.
+
+**Costo stimato per chiudere**: riscrittura/kernel ispirati a
+ggml_vec_dot (unroll 4-8 blocchi, accumulatori multipli, prefetch
+distanziato) per Q8_0 e Q4_K — giorni di lavoro mirato + verifica di
+parità numerica. Non è una micro-ottimizzazione, è un porting kernel.
+
+**Decisione utente richiesta**: investire su kernel ggml-style mirati
+(item di lavoro grande) oppure accettare 1.9 vs 3.0 tok/s su 3B CPU.
+
+## Esito Fase 73h — Rivalidazione gap su macchina libera (2026-11-28)
+
+Macchina libera (18 GB RAM liberi, nessun processo concorrente). Stesse condizioni: 3B Q8_0, 8 thread, prompt identico, 96 token.
+
+| Motore | tok/s | Nota |
+|---|---|---|
+| Serius (AVX-512+VNNI) | **2.075** | run singola a freddo |
+| llama.cpp AVX2 | **2.86 / 2.83** | due run consecutive a caldo |
+| llama.cpp AVX2 (misura precedente) | 3.02 | finestra turbo, non ripetuta |
+
+**Gap corretto: ~1.37x** (non 1.57x). La misura 1.92 tok/s di Serius era
+contaminata da processi concorrenti (un `serius.exe` build-ninja da 10.8 GB
+e un loop di run fallite per `bad allocation`); il 3.02 di llama.cpp era una
+finestra termica favorevole. A regime termico sostenuto il gap reale è
+~2.07 vs ~2.85 tok/s.
+
+Conferme collaterali:
+- Load fallisce con `bad allocation` se <~5 GB RAM liberi (modello 3B Q8_0
+  richiede ~4 GB packed + KV + overhead).
+- La varianza termica su questo portatile è ±15-20% tok/s tra run fredde
+  e calde: ogni A/B richiede macchina effettivamente libera.
+
+## Esito Fase 73i — Benchmark alternato (2026-11-28, macchina libera)
+
+3 giri alternati Serius ↔ llama.cpp AVX2, stesso modello 3B Q8_0, 8 thread,
+96 token, prompt identico. llama-server resta caldo tra i giri (solo Serius
+ricarica il modello ogni round).
+
+| Round | Serius tok/s | llama.cpp tok/s |
+|---|---|---|
+| 1 | 2.170 | 2.722 |
+| 2 | 2.160 | 2.399 |
+| 3 | 2.212 | 2.684 |
+| **media** | **2.181** | **2.602** |
+
+**Gap sostenuto reale: ~1.19x** (2.60 vs 2.18 tok/s).
+
+Note:
+- Serius è estremamente consistente (2.16-2.21, ±1%); llama.cpp ha più
+  varianza (2.40-2.72, ±6%) — possibile contesa con il load del modello
+  Serius nelle fasi adiacenti o scheduling diverso.
+- Il "gap 1.57x" iniziale era largamente artefatto di misura: processi
+  concorrenti + finestra termica. Nemmeno l'ipotesi "kernel-level gap"
+  regge: a regime il motore è a ~84% di llama.cpp AVX2, non ~64%.
+- Serius usa AVX-512+VNNI contro AVX2 di llama.cpp: a parità di efficienza
+  attesa saremmo favoriti, il residuo 1.19x è il costo reale di
+  formato/kernel/graph attuale.
+
+## Esito Fase 73j — Ipotesi "combo micro-ott" (2026-11-28)
+
+Test: `SERIUS_SPINPOOL=1` (pool persistente su TUTTE le regioni parallele:
+GEMV + attention) in alternato con llama.cpp, 3 giri, macchina libera.
+
+| Round | Serius+SpinPool | llama.cpp |
+|---|---|---|
+| 1 | 2.272 | 2.644 |
+| 2 | 2.176 | 2.654 |
+| 3 | 2.199 | 2.710 |
+| **media** | **2.216** | **2.669** |
+
+**Esito: parità** (+1.6% vs baseline 2.181, entro il rumore; il round 1 a
+2.27 era warm-up). L'ipotesi combo non regge: gli overhead che ogni
+micro-ott toglie sono già ~nulli perché OMP attivo tiene i worker in spin
+e i kernel sono DRAM-bound — non c'è nulla da cumulare.
+
+Gap vs llama in questa sessione: 2.22 vs 2.67 → **~1.20x stabile**.
+llama.cpp same-session mean è salito a 2.67 (macchina più fresca) — la
+varianza termica tra sessioni è ~±5% anche per il riferimento.
+
+## Esito Fase 73k — Profilo pulito + riconciliazione bucket (2026-11-28)
+
+Macchina libera (nessun serius/bench attivo). Run: 3B Q8_0, `--gpu cpu`,
+8 thread, 96 token, prompt identico, `SERIUS_PROF=1 SERIUS_PROF_EVERY=48`.
+
+**Riconciliazione**: `[chatprof] fwd=385.6ms/tok`; somma bucket prof
+(attn_pre+attn_hd+attn_post+mlp+head) = ~377ms → copertura ~98%.
+Il precedente `[prof-final]` con somme ~28ms era di un'altra sessione/
+modello (contaminato) — l'instrumentazione è corretta: `report()` azzera
+contatori ogni `SERIUS_PROF_EVERY` call e `print_avg` divide per `calls`
+(parziale sull'ultimo intervallo).
+
+**Breakdown per token (36 layer, Q8_0)**:
+
+| Sezione | ms/tok | GB/s effettivi |
+|---|---|---|
+| gate_up GEMV | 200.8 | ~8.6 |
+| down GEMV | 103.1 | ~8.4 |
+| qkv GEMV | 25.6 | ~7.8 |
+| o GEMV | 20.0 | ~8.0 |
+| attention+seriale | ~22 | — |
+| lm_head GEMV | 21.2 | ~8.3 |
+| **totale GEMV** | **~371** | **~8.4 medio** |
+
+**Correzione su lm_head**: non è Q8_0 — `hf_llama_loader.cpp:746`
+requantizza `output.weight`/`token_embd` a **Q4_0** a load
+(`quantize_fp32_to_q40`), quindi lm_head = 151936×2048×~0.5625B ≈
+**175MB**, non 330MB. A 21.2ms fa ~8.3GB/s — in linea con tutti gli
+altri GEMV. La presunta anomalia "lm_head a 15.6GB/s" era un errore di
+conteggio byte mie: **non esiste effetto contesto**, tutti i kernel
+streamano uniformemente a ~8.4GB/s.
+
+**Test extra**:
+- `SERIUS_PREFETCH=1`: **1.41 tok/s vs 2.31 baseline — PEGGIORATO**
+  (fwd 635 vs 385ms). Il prefetch rilegge gli stessi byte che il GEMV
+  rileggerà → raddoppia il traffico DRAM; L3 (24MB) non contiene nemmeno
+  un layer (~90MB). Default OFF confermato corretto.
+- `SERIUS_NO_INTDOT=1` (fp dequant path): **2.03 tok/s vs 2.31 baseline —
+  VNNI int-dot ~14% più veloce anche sul 3B**. Confermato tenere intdot
+  ON di default.
+
+**Stato del gap**: SERIUS ~2.31 tok/s vs llama.cpp ~2.6-2.85 → ~1.2x.
+Tutto il residuo è efficienza di streaming GEMV: ~8.4 vs ~10.6 GB/s
+effettivi. Kernel già a 4-blocchi/iter con doppia catena dpbusd.

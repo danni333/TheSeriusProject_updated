@@ -55,6 +55,17 @@ float token_logprob(const core::Tensor &logits, size_t row0, int id)
     if (id < 0 || static_cast<size_t>(id) >= vocab || logits.size() < vocab) {
         return 0.0f;
     }
+#ifdef SERIUS_USE_CUDA
+    // Device-resident logits (graph/eager decode): fused max+logsumexp on
+    // GPU — ~0.1 ms vs ~0.7 ms host expf pass per token.
+    if (const void *gp = logits.raw_data_gpu();
+        gp != nullptr && logits.dtype() == hal::DType::Float32) {
+        float lp = 0.0f;
+        if (hal::logprob_row_f32(static_cast<const float *>(gp) + row0 * vocab, static_cast<int>(vocab), id, &lp)) {
+            return lp;
+        }
+    }
+#endif
     const float *row = logits.data() + row0 * vocab;
     float mx = row[0];
     for (size_t v = 1; v < vocab; ++v) {
@@ -62,9 +73,11 @@ float token_logprob(const core::Tensor &logits, size_t row0, int id)
             mx = row[v];
         }
     }
+    // expf (not exp(double)): ~4x faster over 152k entries; the confidence
+    // metric doesn't need double precision.
     double sum_exp = 0.0;
     for (size_t v = 0; v < vocab; ++v) {
-        sum_exp += std::exp(static_cast<double>(row[v]) - static_cast<double>(mx));
+        sum_exp += static_cast<double>(std::exp(row[v] - mx));
     }
     return static_cast<float>(static_cast<double>(row[static_cast<size_t>(id)]) -
                               (std::log(sum_exp) + static_cast<double>(mx)));
@@ -291,6 +304,7 @@ int cmd_chat(int argc, char **argv)
         int next_id = 0;
         float pending_lp = 0.0f;
         bool pending_valid = false;
+        const bool greedy_decode = sampler.temperature() <= 0.0f;
         {
             size_t vocab_size = logits.shape().back();
             size_t last_row = logits.shape()[0] - 1;
@@ -355,7 +369,9 @@ int cmd_chat(int argc, char **argv)
                 t_fwd += now_s() - tf0;
             }
             const double ts0 = chat_prof ? now_s() : 0.0;
-            if (!gpu_sample(next_logits, 0, next_id)) {
+            // Greedy decode needs only argmax (+penalty) — the GPU top-k
+            // preselection + 128KB D2H is pure overhead at temperature 0.
+            if (greedy_decode || !gpu_sample(next_logits, 0, next_id)) {
                 next_id = sampler.sample(next_logits, recent_ids, repeat_penalty);
             }
             pending_lp = token_logprob(next_logits, 0, next_id);

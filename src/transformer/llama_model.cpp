@@ -36,7 +36,10 @@ std::unique_ptr<Node> make_param(const std::vector<size_t> &shape, const std::st
 {
     Tensor tensor_data(shape);
     tensor_data.zeros();
-    auto param_node = std::make_unique<Node>(std::move(tensor_data));
+    // Inference-only model: skip the grad buffer Node would otherwise
+    // allocate at param size — it doubles host RAM for zero benefit
+    // (LLaMAModel is never trained through the autograd Trainer).
+    auto param_node = std::make_unique<Node>(std::move(tensor_data), false);
     param_node->name = param_name;
     return param_node;
 }

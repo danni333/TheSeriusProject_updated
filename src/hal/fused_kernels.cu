@@ -1473,6 +1473,72 @@ int topk_logits_f32(const void *logits_gpu, int vocab, int need, int cap, int *i
     return ncopy;
 }
 
+// logsumexp + id gather: out[0] = sum(exp(x - max)), out[1] = x[id],
+// out[2] = max. `max` is the order-preserving key written by
+// logits_max_kernel, converted back to float on device.
+__global__ void logsumexp_id_kernel(const float *x, int n, const unsigned *gmax, int id, float *out)
+{
+    __shared__ float sdata[32];
+    const float mx = logit_key_to_float(*gmax);
+    float local = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        local += expf(x[i] - mx);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        local += __shfl_down_sync(0xffffffffu, local, o);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        sdata[threadIdx.x >> 5] = local;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < (blockDim.x >> 5); ++i) {
+            s += sdata[i];
+        }
+        atomicAdd(out, s);
+        if (blockIdx.x == 0) {
+            out[1] = (id >= 0 && id < n) ? x[id] : 0.0f;
+            out[2] = mx;
+        }
+    }
+}
+
+bool logprob_row_f32(const void *logits_gpu, int n, int id, float *out, cudaStream_t stream)
+{
+    if (!logits_gpu || !out || n <= 0 || id < 0 || id >= n) {
+        return false;
+    }
+    static unsigned *d_gmax = nullptr;
+    static float *d_out = nullptr;
+    static bool d_init = false;
+    if (!d_init) {
+        if (cudaMalloc(&d_gmax, sizeof(unsigned)) != cudaSuccess ||
+            cudaMalloc(&d_out, 3 * sizeof(float)) != cudaSuccess) {
+            return false;
+        }
+        d_init = true;
+    }
+    const float *x = static_cast<const float *>(logits_gpu);
+    const int threads = 256;
+    const unsigned bx = (unsigned)((n + threads - 1) / threads);
+    const unsigned gbx = bx < 4096u ? bx : 4096u;
+
+    CHECK_CUDA(cudaMemsetAsync(d_gmax, 0, sizeof(unsigned), stream));
+    CHECK_CUDA(cudaMemsetAsync(d_out, 0, 3 * sizeof(float), stream));
+    logits_max_kernel<<<gbx, threads, 0, stream>>>(x, n, d_gmax);
+    logsumexp_id_kernel<<<gbx, threads, 0, stream>>>(x, n, d_gmax, id, d_out);
+    float h[3] = {0.0f, 0.0f, 0.0f};
+    CHECK_CUDA(cudaMemcpyAsync(h, d_out, sizeof(h), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (!(h[0] > 0.0f)) {
+        return false;
+    }
+    *out = h[1] - h[2] - logf(h[0]);
+    return true;
+}
+
 // --- Cooperative top-k selection over collected candidates ---
 //
 // The candidate set from logits_collect_packed_kernel is unordered and can

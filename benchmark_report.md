@@ -4,12 +4,12 @@
 
 | Metric | Value |
 |--------|-------|
-| Time to First Token | 25.94 ms |
-| Prefill TPS | 38.55 tok/s |
-| Decode TPS | 383.16 tok/s |
+| Time to First Token | 57.04 ms |
+| Prefill TPS | 17.53 tok/s |
+| Decode TPS | 460.81 tok/s |
 | Prompt Tokens | 1 |
-| Generated Tokens | 4 |
-| Total Time | 36.38 ms |
+| Generated Tokens | 128 |
+| Total Time | 334.81 ms |
 
 ## Throughput Metrics
 

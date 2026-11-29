@@ -1,5 +1,16 @@
 #include "hf_llama_loader.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -421,6 +432,28 @@ bool load_llama_weights_from_file(const std::string &safetensors_path, model::LL
 }
 
 // ---------------------------------------------------------------------------
+namespace {
+
+void memprof(const char *tag)
+{
+#if defined(_WIN32)
+    char buf[8];
+    size_t blen = 0;
+    if (getenv_s(&blen, buf, sizeof(buf), "SERIUS_MEMPROF") != 0 || blen == 0) {
+        return;
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc))) {
+        std::cerr << "[memprof] " << tag << ": private=" << (pmc.PrivateUsage / 1073741824.0)
+                  << " GiB ws=" << (pmc.WorkingSetSize / 1073741824.0) << " GiB\n";
+    }
+#else
+    (void)tag;
+#endif
+}
+
+}  // namespace
+
 // GGUF loader: dequantise all tensors and map them into the LLaMAModel using
 // the same safetensors-compatible naming convention (HF layout).
 // ---------------------------------------------------------------------------
@@ -617,7 +650,10 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         if (it->second.in != exp_in || it->second.out != exp_out) {
             return {};
         }
-        quant::QuantWeight w = it->second;
+        // Move the packed bytes out of qmap: each QuantWeight is taken exactly
+        // once, and copying would double the ~0.5-1 B/param host footprint
+        // for the whole load (qmap + block members coexisting).
+        quant::QuantWeight w = std::move(it->second);
         if (rope_perm && head_dim >= 2 && (head_dim % 2) == 0 && w.out % head_dim == 0) {
             const size_t half = head_dim / 2;
             const size_t nh = w.out / head_dim;
@@ -751,6 +787,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         }
     }
 
+    memprof("pre-packed-only-release");
     // SERIUS_GGUF_PACKED_ONLY=1: drop the dense FP32 copies of the big
     // projection weights once their packed QuantWeight exists. Decode uses
     // matvec_q; the batched/prefill path dequantizes on the fly. Embeddings,

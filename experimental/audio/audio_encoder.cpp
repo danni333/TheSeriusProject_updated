@@ -148,7 +148,8 @@ Tensor AudioEncoder::encode_mel(const Tensor &mel) const
     }
     Node *projected = matmul(hidden, proj_);
     Tensor result = projected->data.copy();
-    std::unordered_set<Node *> params(parameters().begin(), parameters().end());
+    auto pv = parameters();
+    std::unordered_set<Node *> params(pv.begin(), pv.end());
     core::autograd::free_graph(projected, params);
     return result;
 }

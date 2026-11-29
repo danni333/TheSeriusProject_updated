@@ -5,6 +5,14 @@
 #include <memory>
 #include <string>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include "../distributed/bootstrap.h"
 #include "../hub/downloader.h"
 #include "cli/download_progress.h"
@@ -17,6 +25,26 @@
 
 namespace serius {
 namespace cli {
+
+namespace {
+
+void report_mem_if_requested(const char *tag)
+{
+#if defined(_WIN32)
+    if (getenv("SERIUS_MEMPROF") == nullptr) {
+        return;
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc))) {
+        std::cerr << "[memprof] " << tag << ": private=" << (pmc.PrivateUsage / 1073741824.0)
+                  << " GiB ws=" << (pmc.WorkingSetSize / 1073741824.0) << " GiB\n";
+    }
+#else
+    (void)tag;
+#endif
+}
+
+}  // namespace
 
 std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_path_in, const std::string &gpu_mode,
                                                     const std::string &quant_tag, int gpu_layers)
@@ -170,6 +198,7 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
     const distributed::DistributedTopology &topology =
         (out->dist != nullptr) ? out->dist->topology() : distributed::DistributedTopology::single_node();
     auto model = std::make_unique<model::LLaMAModel>(config, topology);
+    report_mem_if_requested("model-constructed");
 
     if (std::filesystem::is_regular_file(model_path) && model_path.size() >= 5 &&
         model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
@@ -196,6 +225,7 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
             std::cout << "[Serius] --gpu-layers " << gpu_layers
                       << " >= layer count — using full GPU offload decision\n";
         } else if (infer::offload_llama_model_partial(*model, nl)) {
+            report_mem_if_requested("partial-offload");
             out->model = std::move(model);
             return out;
         } else {
@@ -230,6 +260,7 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
         std::cout << "[Serius] CPU inference (--gpu cpu)\n";
     }
 
+    report_mem_if_requested("post-offload");
     out->model = std::move(model);
     return out;
 }

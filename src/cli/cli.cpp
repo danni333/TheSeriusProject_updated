@@ -1,6 +1,8 @@
 #include "cli.h"
 
 #include <iostream>
+#include <new>
+#include <stdexcept>
 
 namespace serius {
 namespace cli {
@@ -51,7 +53,17 @@ int CLI::run(int argc, char **argv)
     }
 
     // Shift arguments (remove command name)
-    return cmd->handler(argc - 1, argv + 1);
+    try {
+        return cmd->handler(argc - 1, argv + 1);
+    } catch (const std::bad_alloc &) {
+        std::cerr << "Error: out of memory while running '" << arg
+                  << "'. The model may be too large for this machine's RAM; "
+                     "try a smaller quantization or SERIUS_GGUF_PACKED_ONLY=1.\n";
+        return 1;
+    } catch (const std::exception &e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
 }
 
 void CLI::print_help() const

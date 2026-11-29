@@ -296,6 +296,11 @@ int Sampler::sample_greedy(const core::Tensor &logits) const
 bool sample_gpu_candidates(const core::Tensor &logits, size_t row, const Sampler &sampler, int &out_id)
 {
 #ifdef SERIUS_USE_CUDA
+    // Greedy decode needs only argmax — the GPU top-k + D2H round-trip costs
+    // ~1-3 ms/token for zero benefit. Fall through to the host argmax.
+    if (sampler.temperature() <= 0.0f) {
+        return false;
+    }
     const void *gp = logits.raw_data_gpu();
     if (gp == nullptr) {
         return false;

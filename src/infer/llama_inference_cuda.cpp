@@ -237,7 +237,11 @@ static bool quant_prefill_ready_range(const model::LLaMAModel &model, size_t lay
         const auto *b = model.layers()[i].get();
         const quant::QuantWeight *ws[] = {&b->qkv_w, &b->gate_up_w, &b->o_w, &b->down_w};
         for (const quant::QuantWeight *qw : ws) {
-            if (!qw->valid() || qw->dev_stride == 0 || qw->gpu_data == nullptr) {
+            // GPU-range layers have their host `bytes` released after upload
+            // (partial offload), so validity here means GPU residency + shape,
+            // not QuantWeight::valid() which requires non-empty host bytes.
+            if (qw->type == quant::QuantType::UNSUPPORTED || qw->in == 0 || qw->out == 0 ||
+                qw->dev_stride == 0 || qw->gpu_data == nullptr) {
                 return false;
             }
         }
@@ -1234,6 +1238,20 @@ Tensor llama_forward_single_token_cuda_graph(const model::LLaMAModel &model, int
         ctx.captured = true;
     }
 
+    // Optional GPU-side timing (SERIUS_GPU_TIME=1): events on stream 0 around
+    // graph launch + logits D2H measure the device span; accumulated and
+    // printed every 128 tokens so stderr isn't flooded.
+    static const bool gt = env_nonempty("SERIUS_GPU_TIME");
+    static cudaEvent_t gt_e0 = nullptr, gt_e1 = nullptr;
+    static double gt_acc = 0.0;
+    static int gt_n = 0;
+    if (gt && gt_e0 == nullptr) {
+        cudaEventCreate(&gt_e0);
+        cudaEventCreate(&gt_e1);
+    }
+    if (gt) {
+        cudaEventRecord(gt_e0, 0);
+    }
     CHECK_CUDA(cudaGraphLaunch(ctx.exec, 0));
     for (size_t i = 0; i < cache->layers.size(); ++i) {
         cache->layers[i].current_len = pos + 1;
@@ -1243,6 +1261,16 @@ Tensor llama_forward_single_token_cuda_graph(const model::LLaMAModel &model, int
     // doubles as the completion wait — no separate stream sync needed.
     CHECK_CUDA(cudaMemcpy(ctx.logits_host.data(), ctx.logits_dev.raw_data_gpu(), cfg.vocab_size * sizeof(float),
                           cudaMemcpyDeviceToHost));
+    if (gt) {
+        cudaEventRecord(gt_e1, 0);
+        cudaEventSynchronize(gt_e1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, gt_e0, gt_e1);
+        gt_acc += ms;
+        if ((++gt_n & 127) == 0) {
+            std::fprintf(stderr, "[gputime] decode_graph avg=%.2fms n=%d\n", gt_acc / gt_n, gt_n);
+        }
+    }
     return Tensor::host_gpu_view(ctx.logits_host.data(), ctx.logits_dev.raw_data_gpu(), {1, cfg.vocab_size},
                                  hal::DType::Float32);
 }

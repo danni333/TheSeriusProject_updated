@@ -31,7 +31,9 @@ size_t quant_weight_bytes(const quant::QuantWeight &qw)
     if (!qw.valid()) {
         return 0;
     }
-    return qw.dev_stride ? qw.dev_bytes.size() : qw.bytes.size();
+    // dev_bytes is released after the H2D upload, so derive the repacked
+    // size from the row layout (dev_bytes.size() == out * dev_stride).
+    return qw.dev_stride ? qw.dev_stride * qw.out : qw.bytes.size();
 }
 
 /// Whether a packed weight can live on the GPU: valid, 32-aligned inner dim,
@@ -193,8 +195,12 @@ LlamaGpuPlan plan_llama_gpu_offload(const model::LLaMAModel &model)
         return plan;
     }
     plan.free_bytes = free_b;
-    // Keep 10% of free VRAM as headroom for other allocations/fragmentation.
-    plan.fit = (need <= free_b * 9 / 10) ? LlamaGpuFit::kFits : LlamaGpuFit::kInsufficientVram;
+    // `need` already carries a +20% + 256 MiB safety pad over the raw
+    // estimate; the extra headroom only covers KV-cache growth at long
+    // contexts and allocator fragmentation. 5% of free VRAM is enough —
+    // a tighter check pushed borderline models (e.g. 3B Q8_0 on a 6 GiB
+    // card) onto the CPU path at ~10x slower decode.
+    plan.fit = (need <= free_b * 19 / 20) ? LlamaGpuFit::kFits : LlamaGpuFit::kInsufficientVram;
 #else
     plan.fit = LlamaGpuFit::kNoCuda;
 #endif
@@ -273,6 +279,9 @@ bool offload_llama_model_to_gpu(model::LLaMAModel &model)
             }
             qw.gpu_data = be->malloc(qw.dev_bytes.size());
             be->memcpy_h2d(qw.gpu_data, qw.dev_bytes.data(), qw.dev_bytes.size());
+            // Host staging copy is dead after the upload — on big models it
+            // is ~4 B/param-equivalent of pure commit waste.
+            std::vector<uint8_t>().swap(qw.dev_bytes);
         };
         for (auto &blk : model.layers()) {
             upload_qw(blk->qkv_w);
@@ -466,6 +475,7 @@ bool offload_llama_model_partial(model::LLaMAModel &model, size_t n_layers)
         }
         qw.gpu_data = be->malloc(qw.dev_bytes.size());
         be->memcpy_h2d(qw.gpu_data, qw.dev_bytes.data(), qw.dev_bytes.size());
+        std::vector<uint8_t>().swap(qw.dev_bytes);
     };
     auto qw_ready = [](const quant::QuantWeight &qw) { return qw.gpu_data != nullptr && qw.dev_stride != 0; };
     // FP16 param copies for the GPU prefix. cast() replaces the tensor, so
@@ -504,6 +514,26 @@ bool offload_llama_model_partial(model::LLaMAModel &model, size_t n_layers)
             move_param_f16(blk->down_proj.get());
         }
     }
+    // Host packed weights of GPU-range layers are dead after upload: the CPU
+    // suffix only touches layers [n_layers, total) and the GPU prefix reads
+    // gpu_data. Releasing them saves ~0.5-1 B/param per GPU layer — the
+    // difference between fitting and thrashing on large models.
+    auto clear_qw_bytes = [](quant::QuantWeight &qw) {
+        std::vector<uint8_t>().swap(qw.bytes);
+    };
+    for (size_t i = 0; i < n_layers; ++i) {
+        auto &blk = model.layers()[i];
+        clear_qw_bytes(blk->qkv_w);
+        clear_qw_bytes(blk->gate_up_w);
+        clear_qw_bytes(blk->o_w);
+        clear_qw_bytes(blk->down_w);
+        clear_qw_bytes(blk->q_w);
+        clear_qw_bytes(blk->k_w);
+        clear_qw_bytes(blk->v_w);
+        clear_qw_bytes(blk->gate_w);
+        clear_qw_bytes(blk->up_w);
+    }
+
     // norm_weight stays CPU-only (the suffix computes it there). The packed
     // lm_head IS uploaded when possible: the logits GEMV is ~20-25% of CPU
     // suffix time on large-vocab models and runs in <1 ms on GPU. VRAM is

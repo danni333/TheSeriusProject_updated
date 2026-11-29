@@ -142,6 +142,13 @@ int topk_logits_f32(const void *logits_gpu, int vocab, int need, int cap, int *i
 int gpu_topk_raw_candidates(const void *logits_gpu, int vocab, int cap, int max_out, int *idx_out, float *val_out,
                             cudaStream_t stream = nullptr);
 
+/// Log-probability of token `id` for a device FP32 logits row [n]:
+/// writes x[id] - logsumexp(x) to `out`. Two tiny kernels + one 12B D2H
+/// (~0.1 ms), replacing a ~0.7 ms host expf pass per decode token.
+/// Returns false on CUDA error or invalid arguments — callers should fall
+/// back to a host computation.
+bool logprob_row_f32(const void *logits_gpu, int n, int id, float *out, cudaStream_t stream = nullptr);
+
 /// Device-side dtype conversion between FP32/FP16/BF16 (no host round-trip).
 void convert_dtype(void *out, const void *in, size_t n, DType in_dtype, DType out_dtype, cudaStream_t stream = nullptr);
 

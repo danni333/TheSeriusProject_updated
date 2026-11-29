@@ -35,9 +35,27 @@ Per dettagli sul piano a lungo termine vedere i file in `todo/` (in particolare 
 
 ---
 
-## Quick Start (da sorgente)
+## Quick Start
 
-> Nota: i binari precompilati non sono ancora considerati stabili; attualmente il flusso raccomandato è la compilazione da sorgente.
+### Binari precompilati (Windows x64)
+
+Download il pacchetto da [Releases](https://github.com/danni333/TheSeriusProject_updated/releases) o builda localmente (sotto):
+
+- **`serius-windows-x64.zip`** — versione portable, nessuna installazione richiesta.
+- **`Serius-Setup-x64.msi`** — installer Windows (aggiunge `serius` al PATH, voce in Apps & Features, supporta update).
+
+Entrambi includono le DLL runtime Visual C++ e la web UI (`ui/`).
+
+```powershell
+# dopo aver estratto lo zip o installato l'MSI:
+serius doctor --model <modello.gguf>   # verifica CPU/RAM/GPU e fit del modello
+serius serve -m <modello.gguf> -p 8080 --ui ui   # server OpenAI-compat + Web UI
+serius chat -m <modello.gguf>          # chat da terminale
+```
+
+> Nota: i binari sono in versione iniziale (0.x); l'API C++ resta in evoluzione.
+
+### Da sorgente
 
 ### Requisiti
 

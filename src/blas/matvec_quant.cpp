@@ -1311,9 +1311,46 @@ void q80vnni_row_avx512(const uint8_t *row, size_t in, const XQuant &xq, float &
     const size_t row_b = 34;
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
     const __m512i sign_flip = _mm512_set1_epi8(static_cast<char>(0x80));
     float corr = 0.0F;
     size_t b = 0;
+
+    // G1.1: 4 blocks (128 weights, ~136B) per iteration — two independent
+    // zmm dpbusd chains keep more DRAM misses in flight than the 2-block
+    // loop (measured ~9 vs ~13 GB/s streaming wall on i9-11900H).
+    for (; b + 3 < nb; b += 4) {
+        const uint8_t *r0 = row + b * row_b;
+        const uint8_t *r1 = row + (b + 1) * row_b;
+        const uint8_t *r2 = row + (b + 2) * row_b;
+        const uint8_t *r3 = row + (b + 3) * row_b;
+        __m512i wA = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + 2))),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r1 + 2)), 1);
+        __m512i wB = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r2 + 2))),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r3 + 2)), 1);
+        wA = _mm512_xor_si512(wA, sign_flip);
+        wB = _mm512_xor_si512(wB, sign_flip);
+        const __m512i xA = _mm512_loadu_si512(reinterpret_cast<const void *>(xq.q.data() + b * 32));
+        const __m512i xB = _mm512_loadu_si512(reinterpret_cast<const void *>(xq.q.data() + (b + 2) * 32));
+        const __m512i pA = _mm512_dpbusd_epi32(_mm512_setzero_si512(), wA, xA);
+        const __m512i pB = _mm512_dpbusd_epi32(_mm512_setzero_si512(), wB, xB);
+        const __m256 ploA = _mm256_cvtepi32_ps(_mm512_castsi512_si256(pA));
+        const __m256 phiA = _mm256_cvtepi32_ps(_mm512_extracti32x8_epi32(pA, 1));
+        const __m256 ploB = _mm256_cvtepi32_ps(_mm512_castsi512_si256(pB));
+        const __m256 phiB = _mm256_cvtepi32_ps(_mm512_extracti32x8_epi32(pB, 1));
+        const float dw0 = fp16_to_fp32_fast(load_fp16(r0));
+        const float dw1 = fp16_to_fp32_fast(load_fp16(r1));
+        const float dw2 = fp16_to_fp32_fast(load_fp16(r2));
+        const float dw3 = fp16_to_fp32_fast(load_fp16(r3));
+        acc0 = _mm256_fmadd_ps(ploA, _mm256_set1_ps(dw0 * xq.d[b]), acc0);
+        acc1 = _mm256_fmadd_ps(phiA, _mm256_set1_ps(dw1 * xq.d[b + 1]), acc1);
+        acc2 = _mm256_fmadd_ps(ploB, _mm256_set1_ps(dw2 * xq.d[b + 2]), acc2);
+        acc3 = _mm256_fmadd_ps(phiB, _mm256_set1_ps(dw3 * xq.d[b + 3]), acc3);
+        corr += 128.0F * (dw0 * xq.c[b] + dw1 * xq.c[b + 1] + dw2 * xq.c[b + 2] + dw3 * xq.c[b + 3]);
+    }
 
     for (; b + 1 < nb; b += 2) {
         const uint8_t *r0 = row + b * row_b;
@@ -1333,11 +1370,13 @@ void q80vnni_row_avx512(const uint8_t *row, size_t in, const XQuant &xq, float &
         acc1 = _mm256_fmadd_ps(phi, _mm256_set1_ps(dw1 * xq.d[b + 1]), acc1);
         corr += 128.0F * (dw0 * xq.c[b] + dw1 * xq.c[b + 1]);
     }
-    alignas(32) float buf[16];
+    alignas(32) float buf[32];
     _mm256_store_ps(buf, acc0);
     _mm256_store_ps(buf + 8, acc1);
+    _mm256_store_ps(buf + 16, acc2);
+    _mm256_store_ps(buf + 24, acc3);
     float sum = 0.0F;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 32; ++i) {
         sum += buf[i];
     }
     if (b < nb) {

@@ -42,6 +42,7 @@ class Sampler
     int sample_from_candidates_dense(const std::vector<int> &cand_idx, const std::vector<float> &cand_logits,
                                      const int *token_counts, size_t counts_size, float repetition_penalty) const;
 
+    float temperature() const { return temperature_; }
     void set_temperature(float t) { temperature_ = t; }
     void set_top_k(int k) { top_k_ = k; }
     void set_top_p(float p) { top_p_ = p; }

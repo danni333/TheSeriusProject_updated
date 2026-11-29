@@ -130,6 +130,40 @@ inline double now()
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+inline long interval()
+{
+    static const long v = [] {
+#if defined(_MSC_VER)
+        size_t n = 0;
+        char buf[32] = {};
+        if (getenv_s(&n, buf, sizeof(buf), "SERIUS_PROF_EVERY") == 0 && n > 0) {
+            return std::max(1L, std::atol(buf));
+        }
+#else
+        const char *e = std::getenv("SERIUS_PROF_EVERY");
+        if (e != nullptr) {
+            return std::max(1L, std::atol(e));
+        }
+#endif
+        return 300L;
+    }();
+    return v;
+}
+inline void print_avg(const char *tag)
+{
+    Acc &a = acc();
+    if (a.calls <= 0) {
+        return;
+    }
+    const double inv = 1.0 / static_cast<double>(a.calls);
+    std::fprintf(stderr,
+                 "[prof%s] n=%ld attn_pre=%.3f attn_hd=%.3f attn_post=%.3f mlp=%.3f (gu=%.3f rest=%.3f) head=%.3f ms/tok\n"
+                 "[prof-gemv]    gemv: qkv=%.3f o=%.3f gateup=%.3f down=%.3f lm=%.3f ms/tok\n",
+                 tag, a.calls, a.attn_pre * inv * 1e3, a.attn_hd * inv * 1e3, a.attn_post * inv * 1e3,
+                 a.mlp * inv * 1e3, a.mlp_gu * inv * 1e3, a.mlp_rest * inv * 1e3, a.head * inv * 1e3,
+                 a.g_qkv * inv * 1e3, a.g_o * inv * 1e3, a.g_gu * inv * 1e3, a.g_down * inv * 1e3,
+                 a.g_lm * inv * 1e3);
+}
 inline void report()
 {
     if (!enabled()) {
@@ -137,22 +171,43 @@ inline void report()
     }
     Acc &a = acc();
     ++a.calls;
-    if (a.calls % 300 == 0) {
-        std::fprintf(stderr,
-                     "[prof] attn_pre=%.3f attn_hd=%.3f attn_post=%.3f mlp=%.3f (gu=%.3f rest=%.3f) head=%.3f ms/tok\n"
-                     "       gemv: qkv=%.3f o=%.3f gateup=%.3f down=%.3f lm=%.3f ms/tok\n",
-                     a.attn_pre * 1e3, a.attn_hd * 1e3, a.attn_post * 1e3, a.mlp * 1e3, a.mlp_gu * 1e3,
-                     a.mlp_rest * 1e3, a.head * 1e3, a.g_qkv * 1e3, a.g_o * 1e3, a.g_gu * 1e3, a.g_down * 1e3,
-                     a.g_lm * 1e3);
+    if (a.calls % interval() == 0) {
+        print_avg("");
         a.attn_pre = a.attn_hd = a.attn_post = a.mlp = a.mlp_gu = a.mlp_rest = a.head = 0.0;
         a.g_qkv = a.g_o = a.g_gu = a.g_down = a.g_lm = 0.0;
+        a.calls = 0;
     }
+}
+inline void flush()
+{
+    if (enabled()) {
+        print_avg("-final");
+        Acc &a = acc();
+        a.attn_pre = a.attn_hd = a.attn_post = a.mlp = a.mlp_gu = a.mlp_rest = a.head = 0.0;
+        a.g_qkv = a.g_o = a.g_gu = a.g_down = a.g_lm = 0.0;
+        a.calls = 0;
+    }
+}
+struct FlushOnExit
+{
+    ~FlushOnExit() { flush(); }
+};
+inline FlushOnExit &flusher()
+{
+    static FlushOnExit f;
+    return f;
 }
 }  // namespace prof
 
 // Flush-to-zero / denormals-are-zero on the caller thread AND all OpenMP
 // workers. Quantized dequant + exp approximations produce subnormal floats;
 // without DAZ/FTZ every FMA on them traps to microcode (~100x slower).
+// Register prof flush at exit (no-op cost: one static init).
+static const bool g_prof_flusher_registered = [] {
+    (void)prof::flusher();
+    return true;
+}();
+
 static void enable_ftz_daz_once()
 {
     static std::once_flag flag;
@@ -1439,6 +1494,19 @@ static Tensor llama_forward_partial_prefill_last(const model::LLaMAModel &model,
     if (ngpu == 0 || ngpu >= total || seq_len < 2 || !llama_cuda_prefix_batched_ready(model, ngpu) ||
         !llama_cuda_prefix_batched_fresh(cache)) {
         return Tensor({0});
+    }
+    // The CPU suffix batched path runs dense GEMMs: proj_dense dequantizes
+    // packed weights on EVERY call, which is far slower than the per-token
+    // packed matvec_q fallback when SERIUS_GGUF_PACKED_ONLY released the
+    // dense FP32 copies. Require dense weights on every suffix layer.
+    for (size_t i = ngpu; i < total; ++i) {
+        const auto &blk = model.layers()[i];
+        const bool dense_ok = blk->q_proj != nullptr && blk->q_proj->data.size() > 0 &&
+                              blk->gate_proj != nullptr && blk->gate_proj->data.size() > 0 &&
+                              blk->down_proj != nullptr && blk->down_proj->data.size() > 0;
+        if (!dense_ok) {
+            return Tensor({0});
+        }
     }
     const size_t hidden_dim = model.config().hidden_size;
     std::vector<float> hbuf(seq_len * hidden_dim, 0.0f);

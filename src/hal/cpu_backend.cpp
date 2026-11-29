@@ -12,6 +12,13 @@
 
 #include "fused_kernels.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace serius {
 namespace hal {
 
@@ -35,6 +42,17 @@ size_t dtype_size(DType dtype)
             return sizeof(float);
     }
 }
+
+#if defined(_WIN32)
+// Large tensor allocations go through VirtualAlloc so free() returns the
+// commit charge to the OS immediately. _aligned_malloc/_aligned_free route
+// through the CRT heap, which keeps freed multi-GB segments committed —
+// loading then releasing dense FP32 weights (e.g. SERIUS_GGUF_PACKED_ONLY)
+// left tens of GB committed and the process thrashed the pagefile.
+constexpr size_t kVirtualAllocThreshold = 64ull * 1024 * 1024;
+std::mutex g_virtual_ptrs_mu;
+std::unordered_set<void *> g_virtual_ptrs;
+#endif
 
 }  // namespace
 
@@ -74,6 +92,15 @@ void copy_layout(void *dst, const void *src, const size_t *shape, const size_t *
 void *CpuBackend::malloc(size_t size)
 {
     if (size == 0) return nullptr;
+#if defined(_WIN32)
+    if (size >= kVirtualAllocThreshold) {
+        void *ptr = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (ptr != nullptr) {
+            std::lock_guard<std::mutex> lk(g_virtual_ptrs_mu);
+            g_virtual_ptrs.insert(ptr);
+        }
+        return ptr;
+    }
 #if defined(_MSC_VER)
     return _aligned_malloc(size, ALIGNMENT);
 #else
@@ -81,6 +108,11 @@ void *CpuBackend::malloc(size_t size)
     if (posix_memalign(&ptr, ALIGNMENT, size) != 0) ptr = nullptr;
     return ptr;
 #endif
+#else  // !_WIN32
+    void *ptr = nullptr;
+    if (posix_memalign(&ptr, ALIGNMENT, size) != 0) ptr = nullptr;
+    return ptr;
+#endif  // _WIN32
 }
 
 void *CpuBackend::malloc_managed(size_t size)
@@ -102,13 +134,25 @@ void CpuBackend::free_pinned(void *ptr)
 
 void CpuBackend::free(void *ptr)
 {
-    if (ptr != nullptr) {
-#if defined(_MSC_VER)
-        _aligned_free(ptr);
-#else
-        ::free(ptr);
-#endif
+    if (ptr == nullptr) {
+        return;
     }
+#if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lk(g_virtual_ptrs_mu);
+        auto it = g_virtual_ptrs.find(ptr);
+        if (it != g_virtual_ptrs.end()) {
+            g_virtual_ptrs.erase(it);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            return;
+        }
+    }
+#endif
+#if defined(_MSC_VER)
+    _aligned_free(ptr);
+#else
+    ::free(ptr);
+#endif
 }
 
 void CpuBackend::memcpy_h2d(void *dst, const void *src, size_t size)

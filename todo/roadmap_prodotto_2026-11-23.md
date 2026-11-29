@@ -143,6 +143,16 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
   carica e genera** (196 tensori rilasciati, ~143 tensori FP32 residui
   = embd/lm_head/norm). Safety net: il loader rifiuta il modello se una
   proiezione resta senza FP32 e senza QuantWeight valido.
+  **Bug trovato e fixato in verifica (2026-11-27)**: modelli con
+  token_embd/output.weight quantizzati (tutti-Q8_0 come Qwen2.5-3B/7B)
+  producevano gibberish — `require_tensor` skippava anche le
+  embeddings. Fix: stessa esenzione di `load_all_tensors`. Verificato:
+  `dequantize_quant_weight_dense` **bit-exact** vs fp32; Qwen2.5-3B
+  Q8_0 output **identico** baseline ("Paris. The country's official
+  language is French, and the currency used there is the euro (EUR",
+  conf 0.38046) e **più veloce** (18.5s vs 22.7s per 20 token —
+  minore pressione RAM); **Qwen2.5-7B Q8_0 genera coerente** ("Paris,
+  which has a population of", conf 0.53) a ~0.44 tok/s CPU.
 - **Test 3B (2026-11-26, Qwen2.5-3B-Instruct Q8_0, 32 token, 26
   generati)**: ATTENZIONE — `matvec_quant.cpp` corrente abilita int-dot
   **di default sulle CPU AVX512-VNNI** (`vnni_ok`), quindi la baseline
@@ -205,7 +215,8 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
   test di parità se esistenti per matvec_q.
 
 ### 2. Continuous batching nel server HTTP
-- Oggi una request alla volta per modello (`src/server/server*.cpp`).
+- Oggi una request alla volta per modello (`src/server/server*.cpp`,
+  tutto sotto `inference_mutex_`).
 - Serve: sessioni KV multiple per modello (KVCache già istanziato per
   LoadedModel — serve un pool/slot per request), scheduler decode
   round-robin o chunked, SSE per-request isolato.
@@ -213,6 +224,19 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
   graph ctx per slot o path eager per slot extra.
 - Partenza: leggere `handle_chat_completions` in server.cpp e
   `KVCache`/`llama_forward_single_token` dispatch.
+- **Scoping 2026-11-27 (Devin)**: `src/server/batcher.{h,cpp}` contiene
+  già un `ContinuousBatcher` (slot + coda + `iteration(forward_batch)`)
+  ma è **codice morto** — nessun caller. Il vero collo è a valle:
+  serve un decode batched M×1 (oggi `llama_forward_single_token` è
+  single-seq; il batched prefill esiste ma non adatto al decode con KV
+  per-seq). Su GPU il CUDA graph è single-seq: o graph per slot
+  (memoria ×N) o eager batched nuovo. Su CPU il decode è bandwidth-bound
+  → batching aiuta poco (GEMV→GEMM migliora l'efficienza ma la
+  bandwidth resta il tetto). **Raccomandazione onesta**: il payoff
+  reale è su GPU con modelli che stanno in VRAM; stimare 2-4 sessioni
+  di lavoro. Alternativa economica: pool di KV cache + N stream
+  seriali (concurrent requests = context switch, non batching) che
+  almeno toglie l'head-of-line blocking percepito.
 
 ### 3. Prefill GPU batched (gap 0.3x)
 - Batched prefill esiste (`SERIUS_PREFILL_BATCH` ON) ma usa pesi densi
@@ -232,6 +256,50 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
   --latency-only`.
 
 ### 4. Partial offload performance — IN LAVORAZIONE (era: feature shipped rotta)
+- **2026-11-29 — modelli >VRAM (Q8_0) debuggati end-to-end**:
+  - **Bug RAM**: 7B Q8_0 (7.5GB) crashava/subiva paging — commit charge
+    ~63GB su 24GB RAM. Cause: (a) ctor LLaMAModel alloca ~30GB FP32 densi
+    poi packed_only li rilascia ma l'heap CRT tratteneva il commit;
+    (b) `take_quant` copiava QuantWeight da qmap (~7GB dup); (c)
+    `dev_bytes` host restava dopo upload (~4GB); (d) packed bytes dei
+    layer GPU rimanevano in host (~8GB). Fix: CpuBackend usa
+    VirtualAlloc ≥64MB (free → VirtualFree, commit restituito);
+    take_quant fa move da qmap; dev_bytes rilasciato post-upload;
+    bytes packed dei layer GPU-clear liberati; `quant_weight_bytes`
+    ora usa `dev_stride*out`; `quant_prefill_ready_range` non richiede
+    più `valid()` (bytes host vuoti OK).
+  - **Bug velocità**: `llama_forward_suffix_cpu_batched` usa
+    `proj_dense` che dequantizza+traspone OGNI peso packed a OGNI call —
+    con packed_only (no dense FP32) il batched suffix costava ~10GB di
+    dequant per prefill → 150s per 12 token su 3B. Fix: se un suffix
+    layer non ha pesi densi, `llama_forward_partial_prefill_last`
+    ritorna vuoto → fallback per-token con `matvec_q` packed.
+  - **Misure**: 3B Q8_0 `--gpu-layers 12` → **0.87 tok/s** (era 0.08,
+    ~11x); 7B Q8_0 `--gpu-layers 16` → **0.68 tok/s** (era 0.057, ~12x),
+    output corretto. Private mem post-load: 7B = 44GB (era 63GB), 3B =
+    21GB — ancora sopra i 24GB RAM → paging residuo.
+  - **Fix grad tensors (2026-11-24, Devin)**: `make_param` in
+    `llama_model.cpp`/`qwen_model.cpp` creava ogni param con
+    `requires_grad=true` → `Node` ctor alloca `grad` a parità di
+    dimensione (**doppio RAM per tutti i pesi**). Ora
+    `requires_grad=false` (modelli inference-only, mai addestrati via
+    autograd). Risultato: model-constructed 7B 46→28.7GB, 3B 25.6→13GB;
+    **post-offload private: 7B = 15.5GB (era 44GB — sotto i 24GB!),
+    3B = 8.3GB**. Decode 7B: 0.68→0.70 tok/s (paginazione eliminata,
+    stabile). Picco transitorio durante load ancora ~46GB — monitorare.
+    Residuo possibile: `values`/`tensors` heap in gguf_loader,
+    `lm_head_t` transpose copy, KV cache.
+  - `SERIUS_MEMPROF=1` stampa private/WS dopo il load (in llama_loader).
+  - `SERIUS_GGUF_PACKED_ONLY=1` OBBLIGATORIO per modelli >~RAM/3:
+    altrimenti load fallisce (dense FP32 ~4B/param). Da valutare:
+    renderlo automatico su stima dimensione.
+  - **Conferma indipendente (2026-11-29, build-ninja)**: 7B Q8_0
+    `--gpu-layers 16` + packed_only, prompt "Once upon a time", 24 tok:
+    **0.78 tok/s** vs CPU-only **0.54 tok/s** → +45%; output coerente.
+    Layer sweep: 10→~0.3, 16→0.78, 22→0.15 (pressione VRAM degrada —
+    optimum ~16-18 su RTX 3060 6GB). I segfault visti in sessione
+    precedente erano ambientali (zombie 10.8GB + benchmark paralleli),
+    non bug del path.
 - `src/infer/llama_gpu_offload.cpp` + suffix CPU in `llama_inference.cpp`.
 - **Baseline 2026-11-23**: ~0.3-0.6 tok/s — più lento del CPU pieno.
 - **Dopo fix scratch (2026-11-24)**: `DecodeScratch` persistente in
@@ -291,17 +359,49 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
   non finisca nei package.
 
 ### 6. Stabilità
+- **Soak test 4h SUPERATO (2026-11-27)**: `SeriusSoakNightly` ha
+  completato 14400s con SmolLM2-135M Q4_0 su GPU, 4 utenti:
+  **133.177 request, 0 errori, 8.3M token, ~570 tok/s aggregati
+  stabili**, p50 328ms / p99 584ms, VRAM drift 0. RAM "LEAK" era un
+  **falso positivo** del report (drift endpoint -2.1GB = memoria
+  startup rilasciata, non leak) — fixato in `stress/report.cpp`
+  (mediana run vs mediana coda, soglia +256MB).
 - `ctest -j8` flaky: timeout o serializzazione test pesanti (individuare
   quali — probabilmente test CUDA/inferenza).
-- Soak test server: `src/stress/stress_runner.cpp` esiste — eseguire e
-  fixare leak/crash.
 - Rebind listener già fixato (server.cpp run()); verificare con churn.
 
 ### 7. Parità API OpenAI residua
 - `GET /v1/models/{id}` esiste — fare test HTTP live e marcare todo.
-- Verificare: errori standard (`error.message/type/code`), `usage`
-  fields, `logprobs`/`top_logprobs`, `n>1`, `stop` sequences multiple,
-  `presence/frequency_penalty`, `response_format` base.
+- **Fatto (2026-11-27, Devin)**: `stop` (string|array, con holdback
+  corretto anche in streaming), `n>1` → 400 esplicito,
+  `stream_options.include_usage` → chunk usage finale. In
+  `generate_llama`/`stream_llama` + entrambi gli endpoint
+  (`/v1/chat/completions`, `/v1/completions`).
+- **Verificato live (2026-11-28)**: `n:2`→400 `invalid_request_error`;
+  `stop:["5","10"]` su chat → output troncato, `finish_reason:stop`;
+  streaming `stop:["7"]` → nessun "7" nei delta, chunk finale
+  `usage` con `choices:[]` (formato OpenAI esatto); `stop` stringa
+  su `/v1/completions` accettato.
+- **Fatto (2026-11-29, Devin)**: `frequency_penalty`/`presence_penalty`
+  (range [-2,2] validato → 400; applicati ai logits ultima riga in
+  `apply_openai_penalties`, conteggi prompt+generated; se attivi il path
+  GPU-candidates viene bypassato perché i penalty servono i logits CPU).
+  Verificato live: output cambia con penalty=2.0, stream+penalty ok.
+- **Fatto (2026-11-29, Devin)**: `logprobs`/`top_logprobs` (0-20,
+  richiede logprobs:true → 400 altrimenti). Chat: `choices[].logprobs.
+  content[]` {token,bytes,logprob,top_logprobs}; streaming: stesso
+  formato per chunk, allineato ai token emessi (coda su byte-prefix di
+  pending, trim su stop-sequence). Completions: shape legacy
+  {tokens,token_logprobs,top_logprobs,text_offset}. Logprob = softmax
+  temp-scaled full-vocab (top_k/top_p truncation non riflessa —
+  approssimazione documentata). Verificato live su entrambi gli endpoint
+  e in streaming.
+- Ancora mancanti: `response_format` (json_object = hint prompt facile;
+  json_schema = constrained decoding/grammar, grosso lavoro), `user`,
+  errori `param`/`code` completi. NOTA: `stop`/`include_usage`/
+  `penalties`/`logprobs` sono ignorati silenziosamente sui modelli
+  `TransformerModel` (path didattico legacy) — se serve, ritornare 400
+  o implementare lì.
 - WebSocket non richiesto per ora.
 
 ### 8. Unificazione path inferenza

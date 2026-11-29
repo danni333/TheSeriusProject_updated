@@ -929,9 +929,29 @@ void Server::setup_routes()
             field_or(body, "max_tokens", field_or(body, "max_new_tokens", config_.max_new_tokens, types_ok), types_ok);
         const bool stream = field_or(body, "stream", false, types_ok);
         const uint64_t seed_field = field_or(body, "seed", 0ULL, types_ok);
+        const std::vector<std::string> stop = parse_stop_field(body, types_ok);
+        const int n_choices = field_or(body, "n", 1, types_ok);
+        const float frequency_penalty = field_or(body, "frequency_penalty", 0.0f, types_ok);
+        const float presence_penalty = field_or(body, "presence_penalty", 0.0f, types_ok);
+        const bool want_logprobs = field_or(body, "logprobs", false, types_ok);
+        const int top_logprobs_raw = field_or(body, "top_logprobs", 0, types_ok);
+        bool include_usage = false;
+        if (const auto so = body.find("stream_options"); so != body.end() && so->is_object()) {
+            include_usage = field_or(*so, "include_usage", false, types_ok);
+        }
         if (!types_ok) {
             res.status = 400;
             res.set_content("{\"error\":{\"message\":\"request fields have wrong JSON types\"}}", "application/json");
+            return;
+        }
+        if (n_choices != 1) {
+            res.status = 400;
+            res.set_content(
+                nlohmann::json{{"error",
+                                {{"message", "n > 1 is not supported (single completion per request)"},
+                                 {"type", "invalid_request_error"}}}}
+                    .dump(),
+                "application/json");
             return;
         }
         size_t max_new_capped = max_new_raw;
@@ -1064,8 +1084,9 @@ void Server::setup_routes()
             res.set_header("Connection", "keep-alive");
             res.set_chunked_content_provider(
                 "text/event-stream",
-                [this, prompt, max_new, sampler, req_id, requested_model, is_chatml](size_t offset,
-                                                                                      httplib::DataSink &sink) -> bool {
+                [this, prompt, max_new, sampler, req_id, requested_model, is_chatml, stop,
+                 include_usage, frequency_penalty, presence_penalty, top_logprobs](size_t offset,
+                                                                                   httplib::DataSink &sink) -> bool {
                     if (offset > 0) {
                         sink.done();
                         return true;
@@ -1079,7 +1100,8 @@ void Server::setup_routes()
                         LoadedModel *lm = find_model(requested_model);
                         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
                             stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache, req_id,
-                                         requested_model, sink, metrics_.get(), &lm->cached_token_ids, !is_chatml);
+                                         requested_model, sink, metrics_.get(), &lm->cached_token_ids, !is_chatml, stop,
+                                         include_usage, frequency_penalty, presence_penalty, top_logprobs);
                         } else if (lm && lm->transformer && lm->tokenizer) {
                             stream_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, req_id,
                                                requested_model, sink, metrics_.get());
@@ -1114,7 +1136,8 @@ void Server::setup_routes()
         LoadedModel *lm = find_model(requested_model);
         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             gen_res = generate_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
-                                     metrics_.get(), &lm->cached_token_ids, !is_chatml);
+                                     metrics_.get(), &lm->cached_token_ids, !is_chatml, stop, frequency_penalty,
+                                     presence_penalty, top_logprobs);
         } else if (lm && lm->transformer && lm->tokenizer) {
             gen_res = generate_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, metrics_.get());
         } else {
@@ -1144,6 +1167,13 @@ void Server::setup_routes()
         out["choices"] = nlohmann::json::array();
         out["choices"].push_back(
             {{"index", 0}, {"message", {{"role", "assistant"}, {"content", gen_res.text}}}, {"finish_reason", gen_res.finish_reason}});
+        if (top_logprobs >= 0 && !gen_res.logprobs.empty()) {
+            nlohmann::json content = nlohmann::json::array();
+            for (const auto &e : gen_res.logprobs) {
+                content.push_back(logprob_entry_to_json(e));
+            }
+            out["choices"][0]["logprobs"] = {{"content", std::move(content)}};
+        }
         out["usage"] = {{"prompt_tokens", gen_res.prompt_tokens},
                         {"completion_tokens", gen_res.completion_tokens},
                         {"total_tokens", gen_res.prompt_tokens + gen_res.completion_tokens}};
@@ -1171,9 +1201,25 @@ void Server::setup_routes()
         const bool stream = field_or(body, "stream", false, types_ok);
         std::string requested_model = field_or(body, "model", model_name(), types_ok);
         const uint64_t seed_field = field_or(body, "seed", 0ULL, types_ok);
+        const std::vector<std::string> stop = parse_stop_field(body, types_ok);
+        const int n_choices = field_or(body, "n", 1, types_ok);
+        const float frequency_penalty = field_or(body, "frequency_penalty", 0.0f, types_ok);
+        const float presence_penalty = field_or(body, "presence_penalty", 0.0f, types_ok);
+        const bool want_logprobs = field_or(body, "logprobs", false, types_ok);
+        const int top_logprobs_raw = field_or(body, "top_logprobs", 0, types_ok);
         if (!types_ok) {
             res.status = 400;
             res.set_content("{\"error\":{\"message\":\"request fields have wrong JSON types\"}}", "application/json");
+            return;
+        }
+        if (n_choices != 1) {
+            res.status = 400;
+            res.set_content(
+                nlohmann::json{{"error",
+                                {{"message", "n > 1 is not supported (single completion per request)"},
+                                 {"type", "invalid_request_error"}}}}
+                    .dump(),
+                "application/json");
             return;
         }
         if (!std::isfinite(temp) || !std::isfinite(top_p)) {
@@ -1181,6 +1227,23 @@ void Server::setup_routes()
             res.set_content("{\"error\":{\"message\":\"temperature/top_p must be finite\"}}", "application/json");
             return;
         }
+        if (frequency_penalty < -2.0f || frequency_penalty > 2.0f || presence_penalty < -2.0f ||
+            presence_penalty > 2.0f) {
+            res.status = 400;
+            res.set_content(
+                "{\"error\":{\"message\":\"frequency_penalty/presence_penalty must be in [-2, 2]\"}}",
+                "application/json");
+            return;
+        }
+        if (top_logprobs_raw < 0 || top_logprobs_raw > 20 ||
+            (top_logprobs_raw > 0 && !want_logprobs)) {
+            res.status = 400;
+            res.set_content(
+                "{\"error\":{\"message\":\"top_logprobs must be in [0, 20] and requires logprobs:true\"}}",
+                "application/json");
+            return;
+        }
+        const int top_logprobs = want_logprobs ? top_logprobs_raw : -1;
         size_t max_new = max_new_raw;
         if (max_new > kMaxNewTokens) {
             max_new = kMaxNewTokens;
@@ -1222,8 +1285,8 @@ void Server::setup_routes()
             res.set_header("Connection", "keep-alive");
             res.set_chunked_content_provider(
                 "text/event-stream",
-                [this, prompt, max_new, sampler, req_id, requested_model](size_t offset,
-                                                                          httplib::DataSink &sink) -> bool {
+                [this, prompt, max_new, sampler, req_id, requested_model, stop, frequency_penalty,
+                 presence_penalty, top_logprobs](size_t offset, httplib::DataSink &sink) -> bool {
                     if (offset > 0) {
                         sink.done();
                         return true;
@@ -1236,7 +1299,8 @@ void Server::setup_routes()
                     LoadedModel *lm = find_model(requested_model);
                     if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
                         stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache, req_id,
-                                     requested_model, sink, metrics_.get(), &lm->cached_token_ids);
+                                     requested_model, sink, metrics_.get(), &lm->cached_token_ids, true, stop, false,
+                                     frequency_penalty, presence_penalty, top_logprobs);
                     } else if (lm && lm->transformer && lm->tokenizer) {
                         stream_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, req_id,
                                            requested_model, sink, metrics_.get());
@@ -1262,7 +1326,8 @@ void Server::setup_routes()
         LoadedModel *lm = find_model(requested_model);
         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             gen_res = generate_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
-                                     metrics_.get(), &lm->cached_token_ids);
+                                     metrics_.get(), &lm->cached_token_ids, true, stop, frequency_penalty,
+                                     presence_penalty, top_logprobs);
         } else if (lm && lm->transformer && lm->tokenizer) {
             gen_res = generate_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, metrics_.get());
         } else {
@@ -1290,6 +1355,29 @@ void Server::setup_routes()
         out["model"] = requested_model;
         out["choices"] = nlohmann::json::array();
         out["choices"].push_back({{"text", gen_res.text}, {"index", 0}, {"finish_reason", gen_res.finish_reason}});
+        if (top_logprobs >= 0 && !gen_res.logprobs.empty()) {
+            // Legacy completions shape: parallel arrays + per-token top-k.
+            nlohmann::json tokens = nlohmann::json::array();
+            nlohmann::json token_logprobs = nlohmann::json::array();
+            nlohmann::json top_arr = nlohmann::json::array();
+            nlohmann::json offsets = nlohmann::json::array();
+            size_t off = 0;
+            for (const auto &e : gen_res.logprobs) {
+                tokens.push_back(e.token);
+                token_logprobs.push_back(e.logprob);
+                offsets.push_back(static_cast<int64_t>(off));
+                off += e.token.size();
+                nlohmann::json alts = nlohmann::json::array();
+                for (const auto &alt : e.top_logprobs) {
+                    alts.push_back({{"token", alt.token}, {"bytes", alt.bytes}, {"logprob", alt.logprob}});
+                }
+                top_arr.push_back(std::move(alts));
+            }
+            out["choices"][0]["logprobs"] = {{"tokens", std::move(tokens)},
+                                             {"token_logprobs", std::move(token_logprobs)},
+                                             {"top_logprobs", std::move(top_arr)},
+                                             {"text_offset", std::move(offsets)}};
+        }
         out["usage"] = {{"prompt_tokens", gen_res.prompt_tokens},
                         {"completion_tokens", gen_res.completion_tokens},
                         {"total_tokens", gen_res.prompt_tokens + gen_res.completion_tokens}};

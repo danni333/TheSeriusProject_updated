@@ -83,6 +83,10 @@ static quant::QuantWeight make_weight(quant::QuantType t, size_t in, size_t out)
 static void bench_one(const char *name, quant::QuantType t, size_t in, size_t out)
 {
     quant::QuantWeight w = make_weight(t, in, out);
+    std::printf("  [align] bytes.data()=%p mod64=%zu row_bytes=%zu mod64=%zu\n",
+                (const void *)w.bytes.data(),
+                reinterpret_cast<uintptr_t>(w.bytes.data()) & 63,
+                w.row_bytes(), w.row_bytes() & 63);
     std::vector<float> x(in), y(out);
     for (auto &v : x) {
         v = static_cast<float>(static_cast<int>(rnd() % 2001) - 1000) / 1000.0f;
@@ -158,5 +162,25 @@ int main()
     bench_one("Q8_0", quant::QuantType::Q8_0, K2, N2);
     bench_one("Q4_K", quant::QuantType::Q4_K, K2, N2);
     bench_one("Q5_K", quant::QuantType::Q5_K, K2, N2);
+
+    // Cold-DRAM shapes: weight >> L3 (24MB) so every iteration streams
+    // from memory — this is the real decode condition (a different
+    // layer's weights each call). N=32768 -> 75-136MB per weight.
+    std::printf("\n--- cold-DRAM (weight > L3) ---\n");
+    const size_t K3 = 4096, N3 = 32768;
+    bench_one("Q4_0", quant::QuantType::Q4_0, K3, N3);
+    bench_one("Q4_K", quant::QuantType::Q4_K, K3, N3);
+    bench_one("Q5_K", quant::QuantType::Q5_K, K3, N3);
+    bench_one("Q8_0", quant::QuantType::Q8_0, K3, N3);
+
+    // Decode shapes of Qwen2.5-3B (K=2048): gate_up N=22016, down N=2048
+    // (in=11008 -> use K=11008 below), qkv N=2304, lm_head N=151936.
+    // Is the small-N GEMV bandwidth gap (8 vs 15 GB/s in-situ) reproducible?
+    std::printf("\n--- decode shapes (Qwen2.5-3B, Q8_0) ---\n");
+    bench_one("Q8_0", quant::QuantType::Q8_0, 2048, 22016);   // gate_up
+    bench_one("Q8_0", quant::QuantType::Q8_0, 2048, 2304);    // qkv-ish
+    bench_one("Q8_0", quant::QuantType::Q8_0, 2048, 2048);    // o-ish
+    bench_one("Q8_0", quant::QuantType::Q8_0, 2048, 151936);  // lm_head
+    bench_one("Q8_0", quant::QuantType::Q8_0, 11008, 2048);   // down
     return 0;
 }

@@ -27,7 +27,8 @@ Node *make_param(const std::vector<size_t> &shape, const std::string &name)
 {
     Tensor t(shape);
     t.zeros();
-    Node *n = new Node(std::move(t));
+    // Inference-only model: no grad buffer (see llama_model.cpp make_param).
+    Node *n = new Node(std::move(t), false);
     n->name = name;
     return n;
 }
