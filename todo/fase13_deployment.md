@@ -337,7 +337,13 @@ class RequestQueue {
   `--model models/smollm2-q4` (GGUF) → chat/completions 200, streaming SSE
   con `[DONE]`, 400 su JSON malformato.
 
-- WebSocket streaming (endpoint `/v1/chat/stream` del design originale).
+- ~~WebSocket streaming~~ — **fatto**: `serius serve --ws-port N` avvia un
+  listener RFC 6455 dedicato (`src/server/server_ws.cpp`: handshake SHA-1,
+  frame codec con unmask client, DataSink→WS adapter su
+  stream_llama/transformer/fallback — stessa inference_mutex_, metrics e
+  sampler del path HTTP). Contratto: una JSON text message per request
+  (stessi campi di /v1/chat/completions) → SSE chunks come WS text
+  messages. Test: `ServerTest.WebSocketStreaming`.
 - Continuous batching / PagedAttention (richiede inferenza concorrente;
   oggi `inference_mutex_` serializza le richieste).
 - Bottiglia decode residua: ~424 kernel/token dominati dal tempo di
