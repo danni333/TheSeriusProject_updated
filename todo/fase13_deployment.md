@@ -337,15 +337,23 @@ class RequestQueue {
   `--model models/smollm2-q4` (GGUF) → chat/completions 200, streaming SSE
   con `[DONE]`, 400 su JSON malformato.
 
-**Rimasto:**
-
 - WebSocket streaming (endpoint `/v1/chat/stream` del design originale).
 - Continuous batching / PagedAttention (richiede inferenza concorrente;
   oggi `inference_mutex_` serializza le richieste).
-- Tipo `qwen` in serve (riconosciuto ma rifiutato con messaggio).
-- Test `test_concurrent` e benchmark TTFT/throughput del piano di verifica.
-- Partial offload / multi-GPU per modelli che non stanno in VRAM
-  (oggi: GPU full o CPU, niente via di mezzo).
 - Bottiglia decode residua: ~424 kernel/token dominati dal tempo di
   esecuzione dei GEMV quantizzati warp-per-row (sottoutilizzo GPU sui
   modelli piccoli); servirebbe restructuring dei kernel GEMM.
+
+**Rimasto — verifiche chiuse nel frattempo:**
+
+- Tipo `qwen` in serve: `--type qwen` è mappato a `llama` in
+  `cmd_serve`/`cmd_chat` (l'arch GGUF determina il path, non il flag) —
+  verificato con GGUF Qwen2.5 end-to-end.
+- `test_concurrent`: `ServerTest.ConcurrentChatCompletions` — 10 richieste
+  `/v1/chat/completions` parallele contro modello LLaMA tiny, tutte 200.
+- TTFT: `serius stress --stream` misura time-to-first-token via
+  `ContentReceiver` httplib (primo chunk SSE con `"content"`); report
+  espone `ttft_p50_ms`/`ttft_p99_ms` in JSON e ASCII. Verificato live:
+  p50 ~9.5s su qwen25-coder-1.5b Q4_0 CPU.
+- Partial offload: `--gpu-layers N` in serve/chat attiva
+  `plan_llama_gpu_offload` (via di mezzo GPU/CPU per modelli grandi).
