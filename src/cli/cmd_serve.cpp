@@ -104,6 +104,12 @@ int cmd_serve(int argc, char **argv)
     }
 
     std::string model_path = parser.get("model");
+    // Convenience: `serius serve model.gguf` works like `--model model.gguf`.
+    // Without this the positional was silently ignored and the server started
+    // with no model (fallback echo responses).
+    if (model_path.empty() && !parser.positionals().empty()) {
+        model_path = parser.positionals().front();
+    }
     std::string model_type = parser.get("type", "llama");
     const std::string gpu = parser.get("gpu", "auto");
 

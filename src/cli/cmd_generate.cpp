@@ -53,10 +53,14 @@ int cmd_generate(int argc, char **argv)
     }
 
     // Rebuild argv for cmd_chat.
+    std::string model = parser.get("model");
+    if (model.empty() && !parser.positionals().empty()) {
+        model = parser.positionals().front();
+    }
     std::vector<std::string> args = {
         "chat",
         "--model",
-        parser.get("model"),
+        model,
         "--prompt",
         prompt,
         "--system",

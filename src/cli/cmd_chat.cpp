@@ -113,6 +113,9 @@ int cmd_chat(int argc, char **argv)
     }
 
     std::string model_path = parser.get("model");
+    if (model_path.empty() && !parser.positionals().empty()) {
+        model_path = parser.positionals().front();
+    }
     std::string model_type = parser.get("type", "llama");
     float temperature = parser.get_float("temperature", defaults::kTemperature);
     int top_k = parser.get_int("top-k", defaults::kTopK);
