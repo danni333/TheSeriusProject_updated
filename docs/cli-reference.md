@@ -20,6 +20,9 @@ serius chat [OPTIONS]
 | `--threads` | `-t` | Number of threads | `4` |
 | `--temperature` | | Sampling temperature | `0.7` |
 | `--max-tokens` | | Maximum tokens to generate | `256` |
+| `--gpu` | | GPU backend (`auto`/`cpu`/`cuda`) | `auto` |
+| `--gpu-layers` | | Partial GPU offload: `auto`/`-1` (fit-based), `0` (off), `N` (force) | `auto` |
+| `--requant` | | Requantize Q8_0 layer weights at load: `q41`\|`q40` (faster decode, some quality loss) | off |
 
 **Example:**
 
@@ -50,7 +53,23 @@ serius serve [OPTIONS]
 | `--top-k` | | Default top-k sampling (0 = disabled) | `40` |
 | `--top-p` | | Default top-p (nucleus) sampling | `0.9` |
 | `--gpu` | | GPU backend (`auto`/`cpu`/`cuda`) | `auto` |
+| `--gpu-layers` | | Partial GPU offload: `auto`/`-1` (fit-based), `0` (off), `N` (force) | `auto` |
 | `--ui` | | Web UI directory | `ui` |
+| `--health-port` | | Dedicated port for `/health` and `/metrics` (`0` = disabled) | `0` |
+| `--ws-port` | | WebSocket port for streaming chat (`0` = disabled) | `0` |
+| `--max-batch` | | Continuous batching: max concurrent decoding slots per model (`1` = off) | `1` |
+| `--max-waiting` | | Continuous batching: max queued waiting requests per model | `64` |
+| `--slot-timeout` | | Per-request timeout in ms for batched mode (`0` = disabled) | `0` |
+| `--guardrails` | | Enable phrase-based input/output guardrails | `false` |
+| `--guardrail-phrases` | | Comma-separated blocklisted phrases | `` |
+| `--rag` | | Enable `/v1/rag/*` and `"rag"` chat injection (`SERIUS_EXPERIMENTAL_RAG=ON`) | `false` |
+| `--rag-index` | | RAG index file path | `serius_rag.index` |
+| `--rag-embed-model` | | Embedding model (GGUF/safetensors) for RAG retrieval | `` |
+| `--rag-top-k` | | Default RAG top-k results | `5` |
+| `--rag-threshold` | | RAG min vector similarity | `0.5` |
+| `--rag-chunk-size` | | RAG chunk size in chars | `1200` |
+| `--rag-chunk-overlap` | | RAG chunk overlap in chars | `150` |
+| `--rag-no-hybrid` | | Disable BM25 + vector hybrid RAG search | `false` |
 
 More models can be loaded/unloaded at runtime via `POST /v1/models/load` and `DELETE /v1/models/{id}`.
 
@@ -98,6 +117,8 @@ Generate text from a single prompt (non-interactive).
 serius generate -m <model> -p "Your prompt" [OPTIONS]
 ```
 
+Accepts the same model-loading flags as `serius chat` (`--gpu`, `--gpu-layers`, `--requant`, `--quant`, `--embed-model`, …).
+
 ### `serius convert`
 
 Convert between GGUF and HuggingFace safetensors formats (both directions).
@@ -140,7 +161,7 @@ serius eval --model models/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k
 Options: `--model/-m` (path or `hf://repo`), `--task/-t` (`ppl`), `--file/-f`
 (corpus file), `--text/-x` (inline text), `--context/-c` (tokens per forward,
 default 512), `--max-tokens/-n` (cap scored tokens, 0 = all), `--gpu/-g`
-(auto/cpu/cuda), `--quant` (GGUF tag for `hf://`).
+(auto/cpu/cuda), `--quant` (GGUF tag for `hf://`), `--requant` (`q41`/`q40`).
 
 ### `serius inspect`
 
@@ -247,6 +268,20 @@ Model:
 
 Network:
 ✅ Port: 8080 is free on 127.0.0.1 — ready for `serius serve`
+```
+
+### `serius rag`
+
+> **Sperimentale**: richiede la build con `-DSERIUS_EXPERIMENTAL_RAG=ON`.
+
+Manage the local hybrid RAG index (vector + BM25 with RRF):
+
+```bash
+serius rag index <file...> | --text "..." [--index PATH] [--embed-model PATH]
+serius rag query "<question>" [--top-k N] [--prompt]
+serius rag list [--index PATH]
+serius rag remove <id> [--index PATH]
+serius rag clear [--index PATH]
 ```
 
 ### `serius --help`

@@ -30,15 +30,35 @@ Health check endpoint.
 
 ### `GET /metrics`
 
-Prometheus-format metrics.
+Prometheus-format metrics (or JSON when `Accept: application/json` is set).
 
-**Response:**
+**Response (Prometheus):**
 
 ```
-# TYPE serius_requests_total counter
-serius_requests_total 42
-# TYPE serius_tokens_generated counter
-serius_tokens_generated 1337
+# HELP llm_requests_total Total number of inference requests
+# TYPE llm_requests_total counter
+llm_requests_total 42
+# HELP llm_tokens_generated_total Total number of generated tokens
+# TYPE llm_tokens_generated_total counter
+llm_tokens_generated_total 1337
+# HELP llm_active_requests Number of currently active requests
+# TYPE llm_active_requests gauge
+llm_active_requests 0
+# HELP llm_scheduler_running_slots Active slots in continuous-batching schedulers
+# TYPE llm_scheduler_running_slots gauge
+llm_scheduler_running_slots 0
+# HELP llm_scheduler_waiting_slots Queued waiting slots in continuous-batching schedulers
+# TYPE llm_scheduler_waiting_slots gauge
+llm_scheduler_waiting_slots 0
+# HELP llm_requests_cancelled_total Cancelled generation requests
+# TYPE llm_requests_cancelled_total counter
+llm_requests_cancelled_total 0
+# HELP llm_requests_timed_out_total Timed-out generation requests
+# TYPE llm_requests_timed_out_total counter
+llm_requests_timed_out_total 0
+# HELP llm_requests_rejected_total Rejected requests due to full generation queue
+# TYPE llm_requests_rejected_total counter
+llm_requests_rejected_total 0
 ```
 
 ### `GET /v1/models`
@@ -142,6 +162,8 @@ Generate chat completion.
 | top_p | float | 0.9 | Nucleus sampling (0.0-1.0) |
 | top_k | int | 40 | Top-k sampling (0 = disabled) |
 | stream | bool | false | Enable SSE streaming |
+| timeout_ms | int | 0 | Per-request timeout in ms (batched mode; `0` = server default; `504` on timeout) |
+| rag | bool \| object | false | Retrieve local RAG context when `--rag` is enabled (`true` or `{"enabled": true, "top_k": N}`) |
 
 **Response (non-streaming):**
 
@@ -257,6 +279,16 @@ Generate embeddings for text.
   }
 }
 ```
+
+### RAG Endpoints (Experimental, `--rag`)
+
+Requires building with `-DSERIUS_EXPERIMENTAL_RAG=ON` and launching `serius serve --rag`. Returns `503 rag_unavailable` when disabled.
+
+- `POST /v1/rag/documents` — ingest `{"id"?, "text", "metadata"?}` -> `{"id": "...", "chunks": N}`
+- `GET /v1/rag/documents` — list indexed documents and chunk counts
+- `DELETE /v1/rag/documents/{id}` — remove document and chunks -> `{"removed": "...", "chunks_removed": N}`
+- `POST /v1/rag/query` — hybrid search `{"query", "top_k"?}` -> `{"object": "list", "query": "...", "data": [...]}`
+- `POST /v1/rag/clear` — clear the index -> `{"cleared": true}`
 
 ## Example: Using curl
 
