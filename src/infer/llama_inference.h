@@ -107,6 +107,17 @@ core::Tensor llama_forward_single_token(const model::LLaMAModel &model, int toke
 std::vector<core::Tensor> llama_decode_batch(const model::LLaMAModel &model, const std::vector<int> &token_ids,
                                              const std::vector<size_t> &positions, std::vector<KVCache *> &caches);
 
+#ifdef SERIUS_USE_CUDA
+/// Fused batched decode (F4a): one forward pass over M sequences using
+/// batched GEMV + support kernels. Returns true and fills `out` on success;
+/// returns false when the model/cache/layout isn't eligible and the caller
+/// must fall back to the per-slot eager loop. Defined in
+/// llama_inference_cuda.cpp; never throws for eligibility misses.
+bool llama_decode_batch_fused(const model::LLaMAModel &model, const std::vector<int> &token_ids,
+                              const std::vector<size_t> &positions, std::vector<KVCache *> &caches,
+                              std::vector<core::Tensor> &out);
+#endif
+
 /// Programmatic kill-switch for the CUDA decode graph. CUDA graphs embed a
 /// single KVCache's device pointers, so the continuous-batching scheduler
 /// (many KV caches, interleaved decode) must run eager. Reference-counted:

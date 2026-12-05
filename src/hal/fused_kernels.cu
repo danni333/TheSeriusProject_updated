@@ -1217,6 +1217,168 @@ __global__ void gemv_quant_vec_h_kernel(const __half *x, const float *sx16, cons
     }
 }
 
+// --- Batched Mx1 decode GEMV (continuous batching, roadmap F4) ---
+// x is [M][in] FP16 rows, sx is [M][in/16] FP32 (required for kinds 3/4/6),
+// y is [M][out] written as FP16 (y_f16) or FP32. Same packed-weight layout
+// and lane mapping as gemv_quant_vec_h_kernel, but each warp's weight
+// bytes are loaded ONCE and applied to all M activation rows — weight DRAM
+// traffic is amortized M-fold vs launching the single-seq GEMV M times.
+// Dequantized per-block weights (d*nib) are computed once and shared
+// across sequences; only x and sx differ per sequence.
+template <int M>
+__global__ void gemv_quant_vec_h_batch_kernel(const __half *x, const float *sx, const uint8_t *w, void *y, int y_f16,
+                                              int in, int out, int stride, int qs, int d_off, int m_off, int kind)
+{
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const bool fast = (kind == 3 || kind == 4 || kind == 6);
+    const int r0 = warp * (fast ? 4 : 1);
+    if (r0 >= out) return;
+
+    const int bpr = in >> 5;
+    const bool has_m = (kind == 4 || kind == 6 || kind == 7);
+    const int sxw = bpr * 2;  // sx row stride in floats = in/16
+
+    if (fast) {
+        // Same k-major lane mapping as the single-seq kernel: lane>>3 picks
+        // one of 4 rows, lane&7 strides 32-weight blocks by 8.
+        const int row_local = lane >> 3;
+        const int q = lane & 7;
+        const int rrow = r0 + row_local;
+        const int rclamp = (rrow < out) ? rrow : (out - 1);
+        const uint8_t *wr = w + (size_t)rclamp * stride;
+        const uint8_t *darr = wr + d_off;
+        const uint8_t *marr = (m_off != 0) ? wr + m_off : nullptr;
+
+        float accA[M], accB[M];
+#pragma unroll
+        for (int s = 0; s < M; ++s) {
+            accA[s] = 0.0f;
+            accB[s] = 0.0f;
+        }
+        const int maxit = (bpr + 7) >> 3;
+        for (int t = 0; t < maxit; t += 4) {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int b = q + 8 * (t + u);
+                if (b >= bpr) continue;
+                const uint4 v = __ldcs(reinterpret_cast<const uint4 *>(wr + (size_t)b * qs));
+                float d, m;
+                if (kind == 6) {
+                    const uint4 hh = __ldcs(reinterpret_cast<const uint4 *>(wr + d_off + ((b >> 3) << 4)));
+                    k4_block_scales(hh, b & 7, d, m);
+                } else {
+                    d = __half2float(*reinterpret_cast<const __half *>(darr + b * 2));
+                    m = has_m ? __half2float(*reinterpret_cast<const __half *>(marr + b * 2)) : 0.0f;
+                }
+                const float corr = has_m ? m : (-8.0f * d);
+                const int base = b * 32;
+                for (int j = 0; j < 16; j += 4) {
+                    const uint32_t w0 = sel_u32(v, (j + 0) >> 2);
+                    const uint32_t w1 = sel_u32(v, (j + 1) >> 2);
+                    const uint32_t w2 = sel_u32(v, (j + 2) >> 2);
+                    const uint32_t w3 = sel_u32(v, (j + 3) >> 2);
+                    const uint32_t b0 = (w0 >> (((j + 0) & 3) * 8)) & 0xFFu;
+                    const uint32_t b1 = (w1 >> (((j + 1) & 3) * 8)) & 0xFFu;
+                    const uint32_t b2 = (w2 >> (((j + 2) & 3) * 8)) & 0xFFu;
+                    const uint32_t b3 = (w3 >> (((j + 3) & 3) * 8)) & 0xFFu;
+                    // Dequantized weights d*nib — shared across all M rows.
+                    const float dn0 = d * (float)(int)(b0 & 0xFu);
+                    const float dn1 = d * (float)(int)(b1 & 0xFu);
+                    const float dn2 = d * (float)(int)(b2 & 0xFu);
+                    const float dn3 = d * (float)(int)(b3 & 0xFu);
+                    const float dh0 = d * (float)(int)(b0 >> 4);
+                    const float dh1 = d * (float)(int)(b1 >> 4);
+                    const float dh2 = d * (float)(int)(b2 >> 4);
+                    const float dh3 = d * (float)(int)(b3 >> 4);
+#pragma unroll
+                    for (int s = 0; s < M; ++s) {
+                        const __half *xm = x + (size_t)s * in + base;
+                        const uint2 xl2 = __ldg(reinterpret_cast<const uint2 *>(xm + j));
+                        const uint2 xh2 = __ldg(reinterpret_cast<const uint2 *>(xm + 16 + j));
+                        const float2 xa = h22f2(xl2.x), xb = h22f2(xl2.y);
+                        const float2 xc = h22f2(xh2.x), xd = h22f2(xh2.y);
+                        accA[s] = fmaf(dn0, xa.x, accA[s]);
+                        accA[s] = fmaf(dn1, xa.y, accA[s]);
+                        accA[s] = fmaf(dn2, xb.x, accA[s]);
+                        accA[s] = fmaf(dn3, xb.y, accA[s]);
+                        accB[s] = fmaf(dh0, xc.x, accB[s]);
+                        accB[s] = fmaf(dh1, xc.y, accB[s]);
+                        accB[s] = fmaf(dh2, xd.x, accB[s]);
+                        accB[s] = fmaf(dh3, xd.y, accB[s]);
+                    }
+                }
+                // Affine correction terms: m*sx (Q4_1/Q4_K) or -8d*sx (Q4_0),
+                // per 16-element half-block, per sequence.
+#pragma unroll
+                for (int s = 0; s < M; ++s) {
+                    const float *sxm = sx + (size_t)s * sxw + 2 * b;
+                    accA[s] = fmaf(corr, __ldg(sxm), accA[s]);
+                    accB[s] = fmaf(corr, __ldg(sxm + 1), accB[s]);
+                }
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < M; ++s) {
+            float acc = accA[s] + accB[s];
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                acc += __shfl_xor_sync(0xffffffffu, acc, o, 8);
+            }
+            if ((lane & 7) == 0 && rrow < out) {
+                if (y_f16)
+                    reinterpret_cast<__half *>(y)[(size_t)s * out + rrow] = __float2half(acc);
+                else
+                    reinterpret_cast<float *>(y)[(size_t)s * out + rrow] = acc;
+            }
+        }
+        return;
+    }
+
+    // Generic path (Q8_0 kind 5, Q5_K-expanded kind 7): one row per warp.
+    const uint8_t *wr = w + (size_t)r0 * stride;
+    const uint8_t *darr = wr + d_off;
+    const uint8_t *marr = (m_off != 0) ? wr + m_off : nullptr;
+
+    float acc[M];
+#pragma unroll
+    for (int s = 0; s < M; ++s) {
+        acc[s] = 0.0f;
+    }
+    for (int b = lane; b < bpr; b += 32) {
+        const uint4 *qp = reinterpret_cast<const uint4 *>(wr + (size_t)b * qs);
+        const uint4 v0 = qp[0];
+        const uint4 v1 = (qs > 16) ? qp[1] : make_uint4(0u, 0u, 0u, 0u);
+        const float d = __half2float(*reinterpret_cast<const __half *>(darr + b * 2));
+        const float m = has_m ? __half2float(*reinterpret_cast<const __half *>(marr + b * 2)) : 0.0f;
+        const int base = b * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const uint4 vv = (j < 16) ? v0 : v1;
+            const int jb = j & 15;
+            const uint32_t byte = (sel_u32(vv, jb >> 2) >> ((jb & 3) * 8)) & 0xFFu;
+            const float wj = (kind == 5) ? ((float)(int8_t)byte * d) : ((float)(int)byte * d + m);
+#pragma unroll
+            for (int s = 0; s < M; ++s) {
+                acc[s] = fmaf(wj, __half2float(x[(size_t)s * in + base + j]), acc[s]);
+            }
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < M; ++s) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            acc[s] += __shfl_down_sync(0xffffffffu, acc[s], o);
+        }
+        if (lane == 0 && r0 < out) {
+            if (y_f16)
+                reinterpret_cast<__half *>(y)[(size_t)s * out + r0] = __float2half(acc[s]);
+            else
+                reinterpret_cast<float *>(y)[(size_t)s * out + r0] = acc[s];
+        }
+    }
+}
+
 __global__ void block_sums16_h_kernel(const __half *x, float *sx, int n16)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1245,6 +1407,48 @@ void gemv_quant_vec_f16io(const void *x_f16, const void *sx16, const void *w, in
     gemv_quant_vec_h_kernel<<<bx, threads, 0, stream>>>((const __half *)x_f16, (const float *)sx16, (const uint8_t *)w,
                                                         y, y_f16 ? 1 : 0, (int)in, (int)out, stride, qs, d_off, m_off,
                                                         kind, rows_per_warp);
+}
+
+void gemv_quant_vec_h_batch(const void *x_f16, const void *sx16, const void *w, int kind, size_t in, size_t out,
+                            int stride, int qs, int d_off, int m_off, int batch, void *y, bool y_f16,
+                            cudaStream_t stream)
+{
+    if (!x_f16 || !w || !y || in == 0 || out == 0 || batch < 2 || batch > 8 || (in % 32) != 0) return;
+    if ((kind == 3 || kind == 4 || kind == 6) && sx16 == nullptr) return;
+    const bool fast = (kind == 3 || kind == 4 || kind == 6);
+    const int rows_per_warp = fast ? 4 : 1;
+    const int threads = 256;
+    const unsigned warps_per_block = threads / 32;
+    const unsigned rows_per_block = warps_per_block * (unsigned)rows_per_warp;
+    const unsigned bx = (unsigned)((out + rows_per_block - 1) / rows_per_block);
+#define SERIUS_GEMV_BATCH_LAUNCH(MV)                                                              \
+    gemv_quant_vec_h_batch_kernel<MV><<<bx, threads, 0, stream>>>(                                \
+        (const __half *)x_f16, (const float *)sx16, (const uint8_t *)w, y, y_f16 ? 1 : 0, (int)in, \
+        (int)out, stride, qs, d_off, m_off, kind)
+    switch (batch) {
+        case 2:
+            SERIUS_GEMV_BATCH_LAUNCH(2);
+            break;
+        case 3:
+            SERIUS_GEMV_BATCH_LAUNCH(3);
+            break;
+        case 4:
+            SERIUS_GEMV_BATCH_LAUNCH(4);
+            break;
+        case 5:
+            SERIUS_GEMV_BATCH_LAUNCH(5);
+            break;
+        case 6:
+            SERIUS_GEMV_BATCH_LAUNCH(6);
+            break;
+        case 7:
+            SERIUS_GEMV_BATCH_LAUNCH(7);
+            break;
+        default:
+            SERIUS_GEMV_BATCH_LAUNCH(8);
+            break;
+    }
+#undef SERIUS_GEMV_BATCH_LAUNCH
 }
 
 void block_sums16_f16(const void *x_f16, void *sx16, int n16, cudaStream_t stream)
@@ -2556,6 +2760,221 @@ void dequant_qw_f16(const void *w, int kind, size_t in, size_t out, int stride, 
     const long long blocks = (total + threads - 1) / threads;
     dequant_qw_f16_kernel<<<(unsigned)blocks, threads, 0, stream>>>((const uint8_t *)w, (__half *)out_f16, (int)in,
                                                                     (int)out, stride, qs, d_off, m_off, kind);
+}
+
+// --- Batched decode support kernels (M sequences, roadmap F4) ---
+// All take per-sequence data by value (positions, cache pointers) so a
+// single launch covers the whole batch — no per-slot kernel fan-out.
+
+// Per-row positions for the batch kernels; M <= 8 (gemv batch limit).
+struct BatchPos
+{
+    int pos[8];
+    int m;
+};
+
+// Fused bias + RoPE (+ optional scale) over M rows that may be STRIDED in
+// memory (e.g. Q/K slices inside a fused [q|k|v] row buffer). Row `r` starts
+// at data + r*row_stride_elems and holds n_heads*head_dim elements; each
+// row rotates at its own absolute position pos[r].
+template <typename T>
+__global__ void rope_bias_rows_kernel(T *data, int row_stride, int head_dim, int n_heads, float base,
+                                      const T *bias, float scale, BatchPos poss)
+{
+    const int half_dim = head_dim / 2;
+    const int row = blockIdx.y;
+    const int head = blockIdx.x;
+    const int i = threadIdx.x;
+    if (row >= poss.m || i >= half_dim) return;
+
+    T *rbase = data + (size_t)row * (size_t)row_stride;
+    const int pos_offset = poss.pos[row];
+    const int b0 = head * head_dim + i;
+    const int b1 = b0 + half_dim;
+    const float fb0 = bias ? to_float(bias[b0]) : 0.0f;
+    const float fb1 = bias ? to_float(bias[b1]) : 0.0f;
+
+    const float pos = (float)pos_offset;
+    const float freq = 1.0f / powf(base, (float)(2 * i) / (float)head_dim);
+    const float theta = pos * freq;
+    const float cos_v = cosf(theta);
+    const float sin_v = sinf(theta);
+
+    const int head_base = head * head_dim;
+    const int offset0 = head_base + i;
+    const int offset1 = head_base + i + half_dim;
+    const float x0 = to_float(rbase[offset0]) + fb0;
+    const float x1 = to_float(rbase[offset1]) + fb1;
+    rbase[offset0] = (T)((x0 * cos_v - x1 * sin_v) * scale);
+    rbase[offset1] = (T)((x0 * sin_v + x1 * cos_v) * scale);
+}
+
+void rope_bias_rows(void *data, size_t row_stride_elems, size_t head_dim, size_t n_heads, float base,
+                    const void *bias, float scale, const int *pos, size_t m, DType dtype, cudaStream_t stream)
+{
+    if (!data || !pos || m == 0 || m > 8 || head_dim == 0 || n_heads == 0) return;
+    BatchPos poss{};
+    for (size_t i = 0; i < m; ++i) poss.pos[i] = pos[i];
+    poss.m = (int)m;
+    dim3 grid((unsigned)n_heads, (unsigned)m);
+    int threads = (int)((head_dim / 2 + 31) / 32 * 32);
+    if (threads > 1024) threads = 1024;
+    if (dtype == DType::Float16) {
+        rope_bias_rows_kernel<<<grid, threads, 0, stream>>>((__half *)data, (int)row_stride_elems, (int)head_dim,
+                                                            (int)n_heads, base, (const __half *)bias, scale, poss);
+    } else if (dtype == DType::BFloat16) {
+        rope_bias_rows_kernel<<<grid, threads, 0, stream>>>((__nv_bfloat16 *)data, (int)row_stride_elems,
+                                                            (int)head_dim, (int)n_heads, base,
+                                                            (const __nv_bfloat16 *)bias, scale, poss);
+    } else {
+        rope_bias_rows_kernel<<<grid, threads, 0, stream>>>((float *)data, (int)row_stride_elems, (int)head_dim,
+                                                            (int)n_heads, base, (const float *)bias, scale, poss);
+    }
+}
+
+// Fused K+V cache write for M sequences in one launch. Per-sequence device
+// pointers are passed by value (kernel params hold up to ~4KB). k_dst/v_dst
+// are each sequence's cache base; k_src/v_src its projected row ([kv_dim]
+// elems); pos[s] the absolute cache row. v_bias (optional, [kv_dim]) is added
+// to V while writing — replaces the separate add_row_bias on the V row.
+struct KvBatchParams
+{
+    const void *kd[8];
+    const void *vd[8];
+    const void *ks[8];
+    const void *vs[8];
+    const void *vbias;
+    int pos[8];
+    int m;
+    int n_elems;  // kv_dim = cache row stride in elements
+};
+
+__global__ void kv_write_batch_f16_kernel(KvBatchParams p)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = p.m * p.n_elems;
+    if (idx >= total) return;
+    const int s = idx / p.n_elems;
+    const int c = idx - s * p.n_elems;
+    const size_t row = (size_t)p.pos[s];
+    ((__half *)p.kd[s])[(size_t)row * p.n_elems + c] = ((__half *)p.ks[s])[c];
+    float vv = __half2float(((__half *)p.vs[s])[c]);
+    if (p.vbias != nullptr) {
+        vv += __half2float(((__half *)p.vbias)[c]);
+    }
+    ((__half *)p.vd[s])[(size_t)row * p.n_elems + c] = __float2half(vv);
+}
+
+void kv_write_batch_f16(const void *const k_dst[8], const void *const v_dst[8], const void *const k_src[8],
+                        const void *const v_src[8], const void *v_bias, const int *pos, size_t m, size_t n_elems,
+                        cudaStream_t stream)
+{
+    if (!k_dst || !v_dst || !k_src || !v_src || !pos || m == 0 || m > 8 || n_elems == 0) return;
+    KvBatchParams p{};
+    for (size_t i = 0; i < m; ++i) {
+        p.kd[i] = k_dst[i];
+        p.vd[i] = v_dst[i];
+        p.ks[i] = k_src[i];
+        p.vs[i] = v_src[i];
+        p.pos[i] = pos[i];
+    }
+    p.vbias = v_bias;
+    p.m = (int)m;
+    p.n_elems = (int)n_elems;
+    const int total = (int)(m * n_elems);
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+    kv_write_batch_f16_kernel<<<blocks, threads, 0, stream>>>(p);
+}
+
+// Batched single-token GQA decode attention: grid (n_heads, m); blockIdx.y
+// selects the sequence. q rows are strided by n_heads*head_dim inside a
+// [m, hidden] buffer; each sequence has its own K/V cache and position.
+struct GqaBatchParams
+{
+    const void *q;     // [m, q_stride] FP16 — Q slice of a wider row buffer
+    int q_stride;      // elements per q row (e.g. fused qkv_total)
+    const void *K[8];
+    const void *V[8];
+    void *out;  // [m, n_heads*head_dim] FP16, packed rows
+    int pos[8];
+    int m;
+    int n_heads;
+    int n_kv;
+    int head_dim;
+    int kv_dim;
+};
+
+__global__ void gqa_decode_attn_f16_batch_kernel(GqaBatchParams p)
+{
+    extern __shared__ float sm[];
+    const int seq = blockIdx.y;
+    if (seq >= p.m) return;
+    const int hidden = p.n_heads * p.head_dim;
+    const __half *q = (const __half *)p.q + (size_t)seq * p.q_stride;
+    __half *out = (__half *)p.out + (size_t)seq * hidden;
+    gqa_decode_attn_f16_impl(q, (const __half *)p.K[seq], (const __half *)p.V[seq], out, p.pos[seq], p.n_heads,
+                             p.n_kv, p.head_dim, p.kv_dim, GQA_DEC_ATTN_MAX_POS, sm);
+}
+
+void gqa_decode_attention_f16_batch(const void *q, const void *const K[8], const void *const V[8], const int *pos,
+                                    size_t m, void *out, int n_heads, int n_kv, int head_dim, int kv_dim,
+                                    int q_stride_elems, cudaStream_t stream)
+{
+    if (!q || !K || !V || !pos || !out || m == 0 || m > 8 || n_heads <= 0 || q_stride_elems <= 0) return;
+    GqaBatchParams p{};
+    p.q = q;
+    p.q_stride = q_stride_elems;
+    p.out = out;
+    for (size_t i = 0; i < m; ++i) {
+        p.K[i] = K[i];
+        p.V[i] = V[i];
+        p.pos[i] = pos[i];
+    }
+    p.m = (int)m;
+    p.n_heads = n_heads;
+    p.n_kv = n_kv;
+    p.head_dim = head_dim;
+    p.kv_dim = kv_dim;
+    const int nthreads = 256;
+    // Fixed max-size shared memory like the devpos variant: w[pos] at front,
+    // query/reduction scratch at GQA_DEC_ATTN_MAX_POS offset.
+    const size_t shmem = (size_t)(GQA_DEC_ATTN_MAX_POS + head_dim + 24) * sizeof(float);
+    dim3 grid((unsigned)n_heads, (unsigned)m);
+    gqa_decode_attn_f16_batch_kernel<<<grid, nthreads, shmem, stream>>>(p);
+}
+
+// Batched SwiGLU over strided gate|up rows: gu is [rows, 2*inter] where the
+// first `inter` columns are gate and the last `inter` are up; out is the
+// contiguous [rows, inter] activation the down projection consumes.
+template <typename T>
+__global__ void swiglu_rows_kernel(T *out, const T *gu, int rows, int inter)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * inter) return;
+    const int r = idx / inter;
+    const int j = idx - r * inter;
+    const T *grow = gu + (size_t)r * 2 * (size_t)inter;
+    const float vg = to_float(grow[j]);
+    const float vu = to_float(grow[inter + j]);
+    const float silu = vg / (1.0f + expf(-vg));
+    out[idx] = (T)(silu * vu);
+}
+
+void swiglu_rows(void *out, const void *gu, size_t rows, size_t inter, DType dtype, cudaStream_t stream)
+{
+    if (!out || !gu || rows == 0 || inter == 0) return;
+    const int total = (int)(rows * inter);
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+    if (dtype == DType::Float16) {
+        swiglu_rows_kernel<<<blocks, threads, 0, stream>>>((__half *)out, (const __half *)gu, (int)rows, (int)inter);
+    } else if (dtype == DType::BFloat16) {
+        swiglu_rows_kernel<<<blocks, threads, 0, stream>>>((__nv_bfloat16 *)out, (const __nv_bfloat16 *)gu, (int)rows,
+                                                           (int)inter);
+    } else {
+        swiglu_rows_kernel<<<blocks, threads, 0, stream>>>((float *)out, (const float *)gu, (int)rows, (int)inter);
+    }
 }
 
 }  // namespace hal

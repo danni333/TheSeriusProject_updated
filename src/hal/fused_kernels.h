@@ -114,6 +114,42 @@ void gemv_quant_vec_f16io(const void *x_f16, const void *sx16, const void *w, in
 /// block_sums16_f32.
 void block_sums16_f16(const void *x_f16, void *sx16, int n16, cudaStream_t stream = nullptr);
 
+/// Batched Mx1 variant of gemv_quant_vec_f16io for continuous batching:
+/// x_f16 is [batch][in] FP16 rows, sx16 is [batch][in/16] FP32 (same layout
+/// as block_sums16_f16 over the flattened buffer; required for kinds 3/4/6),
+/// y is [batch][out] written as FP16 (y_f16) or FP32. `batch` must be in
+/// [2,8]; weight bytes are loaded once and applied to all rows.
+void gemv_quant_vec_h_batch(const void *x_f16, const void *sx16, const void *w, int kind, size_t in, size_t out,
+                            int stride, int qs, int d_off, int m_off, int batch, void *y, bool y_f16,
+                            cudaStream_t stream = nullptr);
+
+/// Fused bias + RoPE (+ scale) over `m` (<=8) rows that may be strided:
+/// row r starts at data + r*row_stride_elems, holds n_heads*head_dim elems,
+/// and rotates at absolute position pos[r]. One launch for the whole batch
+/// (grid = n_heads x m). Replaces per-slot add_row_bias + rope + scale.
+void rope_bias_rows(void *data, size_t row_stride_elems, size_t head_dim, size_t n_heads, float base,
+                    const void *bias, float scale, const int *pos, size_t m, DType dtype,
+                    cudaStream_t stream = nullptr);
+
+/// Fused K+V cache write for `m` (<=8) sequences in one launch. k_dst/v_dst
+/// are each sequence's KV-cache base pointer, k_src/v_src its projected row
+/// ([n_elems] elems each), pos[s] the absolute cache row. v_bias (optional)
+/// is added column-wise to V during the write. FP16 only.
+void kv_write_batch_f16(const void *const k_dst[8], const void *const v_dst[8], const void *const k_src[8],
+                        const void *const v_src[8], const void *v_bias, const int *pos, size_t m, size_t n_elems,
+                        cudaStream_t stream = nullptr);
+
+/// Batched single-token GQA decode attention: one launch covers `m` (<=8)
+/// sequences. q is [m, n_heads*head_dim] FP16 (pre-scaled), out same shape;
+/// each sequence has its own K/V cache base and valid length pos[s] (<=4096).
+void gqa_decode_attention_f16_batch(const void *q, const void *const K[8], const void *const V[8], const int *pos,
+                                    size_t m, void *out, int n_heads, int n_kv, int head_dim, int kv_dim,
+                                    int q_stride_elems, cudaStream_t stream = nullptr);
+
+/// Batched SwiGLU: gu is [rows, 2*inter] (gate cols then up cols), out is the
+/// contiguous [rows, inter] activation consumed by the down projection.
+void swiglu_rows(void *out, const void *gu, size_t rows, size_t inter, DType dtype, cudaStream_t stream = nullptr);
+
 /// Dequantize a packed QuantWeight (dev_bytes repacked layout) into a dense
 /// FP16 [out, in] row-major matrix, for batched (M>1) prefill GEMMs.
 /// kind/stride/qs/d_off/m_off come from the QuantWeight dev_* fields.

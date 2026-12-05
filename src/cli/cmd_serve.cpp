@@ -101,7 +101,13 @@ int cmd_serve(int argc, char **argv)
     parser.add_flag({"guardrails", "", "Enable phrase-based input/output guardrails", false, ""});
     parser.add_flag({"guardrail-phrases", "", "Comma-separated phrases that trigger guardrails", true, ""});
     parser.add_flag({"ws-port", "", "WebSocket port for streaming chat (0 = disabled)", true, "0"});
-    parser.add_flag({"max-batch", "", "Continuous batching: max concurrent generations per model (1 = off)", true, "1"});
+    parser.add_flag({"max-batch",
+                     "",
+                     "Continuous batching: max concurrent generations per model (1 = off; "
+                     "on GPU-resident models decode bypasses CUDA graphs — fused batched "
+                     "kernels apply when eligible, eager per-slot otherwise)",
+                     true,
+                     "1"});
     parser.add_flag({"max-waiting", "", "Continuous batching: max queued waiting requests per model", true, "64"});
     parser.add_flag({"slot-timeout", "", "Per-request generation timeout in ms for batched mode (0 = off)", true, "0"});
     parser.add_flag({"rag", "", "Enable RAG endpoints + 'rag' field in chat completions", false, ""});

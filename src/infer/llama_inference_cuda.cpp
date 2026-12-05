@@ -2089,6 +2089,284 @@ Tensor llama_logits_gpu_last(const model::LLaMAModel &model, const float *normed
     logits.syncToHost();
     return logits;
 }
+
+// --- Fused batched decode (F4a) ---
+// M sequences decode through ONE forward pass: the packed quantized
+// projections run gemv_quant_vec_h_batch (weights loaded once, applied to
+// all M rows), while RoPE/KV-write/attention/SwiGLU use the batched
+// support kernels. Per-slot KV caches and positions are preserved exactly —
+// the math per sequence is identical to llama_forward_single_token_cuda,
+// only the launch structure differs.
+//
+// Eligibility (checked once per call): FP16 full-offload model with every
+// layer's four fused QuantWeights GPU-resident in a kind the batch GEMV
+// supports, all slot caches GPU-backed, positions within the fused-attention
+// 4096 limit, no interpretability hooks, and a supported lm_head.
+// Anything else returns false and the caller falls back to the per-slot
+// eager loop (correctness preserved).
+
+namespace {
+
+struct BatchDecodeScratch
+{
+    size_t m_cap = 0;
+    size_t hidden = 0, kv_dim = 0, inter = 0, n_heads = 0, head_dim = 0, qkv_total = 0, vocab = 0;
+    hal::DType dtype = hal::DType::Float32;
+    int *ids_gpu = nullptr;
+    core::Tensor hs;      // [m, hidden] FP32 residual stream
+    core::Tensor normed;  // [m, hidden] dtype
+    core::Tensor qkv;     // [m, qkv_total] dtype — fused [q|k|v] rows
+    core::Tensor attn;    // [m, hidden] dtype
+    core::Tensor gu;      // [m, 2*inter] dtype
+    core::Tensor act;     // [m, inter] dtype — swiglu output for down_w
+    core::Tensor down;    // [m, hidden] dtype — projection delta
+    core::Tensor logits;  // [m, vocab] FP32
+    core::Tensor sx;      // [m * max(hidden,inter)/16] FP32 block sums
+};
+
+BatchDecodeScratch &batch_decode_scratch()
+{
+    static BatchDecodeScratch s;
+    return s;
+}
+
+bool batch_kind_ok(int kind) { return kind >= 3 && kind <= 7; }
+
+bool qw_batch_ready(const quant::QuantWeight &qw)
+{
+    return qw.gpu_data != nullptr && qw.dev_stride != 0 && batch_kind_ok(qw.dev_kind) && qw.in > 0 && qw.out > 0;
+}
+
+void ensure_batch_scratch(BatchDecodeScratch &ds, size_t m, const model::LLaMAModel &model)
+{
+    const auto &cfg = model.config();
+    const size_t hidden = cfg.hidden_size, n_heads = cfg.num_attention_heads;
+    const size_t kv_dim = cfg.num_key_value_heads * (hidden / n_heads);
+    const size_t inter = cfg.intermediate_size, qkv_total = hidden + 2 * kv_dim;
+    const size_t vocab = cfg.vocab_size;
+    const hal::DType dtype = model.embed_tokens()->data.dtype();
+    const bool dims_ok = ds.hidden == hidden && ds.kv_dim == kv_dim && ds.inter == inter &&
+                         ds.n_heads == n_heads && ds.vocab == vocab && ds.dtype == dtype && ds.qkv_total == qkv_total;
+    if (!dims_ok || m > ds.m_cap) {
+        const size_t mc = std::max(m, dims_ok ? ds.m_cap : (size_t)0);
+        ds.m_cap = std::max<size_t>(mc, 2);
+        ds.hidden = hidden;
+        ds.kv_dim = kv_dim;
+        ds.inter = inter;
+        ds.n_heads = n_heads;
+        ds.head_dim = hidden / n_heads;
+        ds.qkv_total = qkv_total;
+        ds.vocab = vocab;
+        ds.dtype = dtype;
+        ds.hs = core::Tensor::gpu_only({ds.m_cap, hidden}, hal::DType::Float32);
+        ds.normed = core::Tensor::gpu_only({ds.m_cap, hidden}, dtype);
+        ds.qkv = core::Tensor::gpu_only({ds.m_cap, qkv_total}, dtype);
+        ds.attn = core::Tensor::gpu_only({ds.m_cap, hidden}, dtype);
+        ds.gu = core::Tensor::gpu_only({ds.m_cap, 2 * inter}, dtype);
+        ds.act = core::Tensor::gpu_only({ds.m_cap, inter}, dtype);
+        ds.down = core::Tensor::gpu_only({ds.m_cap, hidden}, dtype);
+        ds.logits = core::Tensor::gpu_only({ds.m_cap, vocab}, hal::DType::Float32);
+        ds.sx = core::Tensor::gpu_only({ds.m_cap * std::max(hidden, inter) / 16 + 16}, hal::DType::Float32);
+        if (ds.ids_gpu == nullptr) {
+            CHECK_CUDA(cudaMalloc(&ds.ids_gpu, ds.m_cap * sizeof(int)));
+        } else {
+            CHECK_CUDA(cudaFree(ds.ids_gpu));
+            CHECK_CUDA(cudaMalloc(&ds.ids_gpu, ds.m_cap * sizeof(int)));
+        }
+    }
+}
+
+// One fused quantized projection for the whole batch: computes block sums
+// when the kind needs them, then the Mx1 GEMV.
+void batch_qproj(const quant::QuantWeight &qw, const void *x, void *y, bool y_f16, BatchDecodeScratch &ds, size_t m)
+{
+    const float *sxp = nullptr;
+    if (qw.dev_kind == 3 || qw.dev_kind == 4 || qw.dev_kind == 6) {
+        // x is [m, qw.in] contiguous — flat block sums give [m, in/16].
+        hal::block_sums16_f16(x, ds.sx.raw_data_gpu(), (int)(m * (qw.in / 16)));
+        sxp = static_cast<const float *>(ds.sx.raw_data_gpu());
+    }
+    hal::gemv_quant_vec_h_batch(x, sxp, qw.gpu_data, qw.dev_kind, qw.in, qw.out, (int)qw.dev_stride,
+                                (int)qw.dev_qs, (int)qw.dev_d, (int)qw.dev_m, (int)m, y, y_f16);
+}
+
+}  // namespace
+
+bool llama_decode_batch_fused(const model::LLaMAModel &model, const std::vector<int> &token_ids,
+                              const std::vector<size_t> &positions, std::vector<KVCache *> &caches,
+                              std::vector<core::Tensor> &out)
+{
+#ifdef SERIUS_USE_CUDA
+    static const bool no_batch = env_nonempty("SERIUS_NO_BATCH_GEMV");
+    if (no_batch) return false;
+
+    const size_t m_total = token_ids.size();
+    if (m_total < 2 || positions.size() != m_total || caches.size() != m_total) return false;
+
+    const auto &cfg = model.config();
+    const size_t hidden = cfg.hidden_size, n_heads = cfg.num_attention_heads;
+    const size_t kv_dim = cfg.num_key_value_heads * (hidden / n_heads);
+    const size_t n_layers = model.layers().size();
+    if (n_layers == 0) return false;
+    const hal::DType dtype = model.embed_tokens()->data.dtype();
+    if (dtype != hal::DType::Float16 || model.embed_tokens()->data.raw_data_gpu() == nullptr) return false;
+
+    // Interpretability hooks need the per-slot path's D2H taps.
+    const ActivationHooks &ahooks = activation_hooks();
+    if (ahooks.layer_hidden != nullptr || ahooks.attention_row != nullptr) return false;
+
+    // Every layer must run fully quantized on GPU with the exact shapes the
+    // orchestrator assumes — anything else falls back to the per-slot path.
+    const size_t qkv_total = hidden + 2 * kv_dim, inter = cfg.intermediate_size;
+    for (const auto &layer : model.layers()) {
+        const auto *b = layer.get();
+        const bool shapes_ok =
+            b->qkv_w.in == hidden && b->qkv_w.out == qkv_total && b->gate_up_w.in == hidden &&
+            b->gate_up_w.out == 2 * inter && b->o_w.in == hidden && b->o_w.out == hidden &&
+            b->down_w.in == inter && b->down_w.out == hidden;
+        if (!shapes_ok || !qw_batch_ready(b->qkv_w) || !qw_batch_ready(b->gate_up_w) || !qw_batch_ready(b->o_w) ||
+            !qw_batch_ready(b->down_w)) {
+            return false;
+        }
+    }
+
+    // lm_head: packed quant GEMV or dense FP16 cuBLAS — same coverage as
+    // the single-token tail.
+    const quant::QuantWeight *lq = model.lm_head_q();
+    const bool lm_quant = lq != nullptr && qw_batch_ready(*lq) && lq->in == hidden && lq->out == cfg.vocab_size;
+    const bool lm_dense = !lm_quant && model.lm_head_fp16_t() != nullptr &&
+                          model.lm_head_fp16_t()->raw_data_gpu() != nullptr;
+    if (!lm_quant && !lm_dense) return false;
+
+    // Per-slot preconditions: GPU-backed KV caches and positions inside the
+    // fused-attention window.
+    std::vector<int> pos_i(m_total);
+    std::vector<int> pos_eff(m_total);
+    for (size_t i = 0; i < m_total; ++i) {
+        if (caches[i] == nullptr) return false;
+        if (positions[i] + 1 > 4096) return false;
+        pos_i[i] = (int)positions[i];
+        pos_eff[i] = (int)positions[i] + 1;
+        for (size_t l = 0; l < n_layers; ++l) {
+            if (l >= caches[i]->layers.size()) {
+                // Cache not yet sized for this model — the per-slot path
+                // creates the layers; let it handle this batch.
+                return false;
+            }
+            auto &cl = caches[i]->layers[l];
+            if (cl.k.raw_data_gpu() == nullptr || cl.v.raw_data_gpu() == nullptr) return false;
+        }
+    }
+
+    BatchDecodeScratch &ds = batch_decode_scratch();
+    const size_t esz = get_dtype_size(dtype);  // 2 for FP16
+    const float eps = cfg.rms_norm_eps, rope_base = cfg.rope_theta;
+    const float q_scale = 1.0f / std::sqrt((float)(hidden / n_heads));
+    out.assign(m_total, core::Tensor());
+    std::vector<float> logits_host;
+
+    for (size_t base = 0; base < m_total; base += 8) {
+        const size_t m = std::min<size_t>(8, m_total - base);
+        ensure_batch_scratch(ds, m, model);
+        auto *hs = static_cast<float *>(ds.hs.raw_data_gpu());
+        void *normed_p = ds.normed.raw_data_gpu();
+        void *qkv_p = ds.qkv.raw_data_gpu();
+        void *attn_p = ds.attn.raw_data_gpu();
+        void *gu_p = ds.gu.raw_data_gpu();
+        void *act_p = ds.act.raw_data_gpu();
+        void *down_p = ds.down.raw_data_gpu();
+        void *logits_p = ds.logits.raw_data_gpu();
+
+        // Embed M tokens -> FP32 residual stream [m, hidden].
+        CHECK_CUDA(cudaMemcpyAsync(ds.ids_gpu, token_ids.data() + base, m * sizeof(int), cudaMemcpyHostToDevice, 0));
+        hal::gather_mixed(hs, model.embed_tokens()->data.raw_data_gpu(), ds.ids_gpu, m, hidden, dtype,
+                          hal::DType::Float32);
+
+        const auto &layers = model.layers();
+        for (size_t li = 0; li < n_layers; ++li) {
+            const auto *blk = layers[li].get();
+
+            hal::rmsnorm_mixed(normed_p, hs, blk->input_layernorm_weight->data.raw_data_gpu(), hidden, m, eps, dtype);
+            batch_qproj(blk->qkv_w, normed_p, qkv_p, true, ds, m);
+
+            // RoPE+bias+scale on the strided Q/K column blocks of qkv rows.
+            const void *qb = blk->q_bias ? blk->q_bias->data.raw_data_gpu() : nullptr;
+            const void *kb = blk->k_bias ? blk->k_bias->data.raw_data_gpu() : nullptr;
+            int pos_chunk[8];
+            for (size_t s = 0; s < m; ++s) pos_chunk[s] = pos_i[base + s];
+            hal::rope_bias_rows(qkv_p, ds.qkv_total, hidden / n_heads, n_heads, rope_base, qb, q_scale, pos_chunk, m,
+                                dtype);
+            hal::rope_bias_rows(static_cast<char *>(qkv_p) + hidden * esz, ds.qkv_total, hidden / n_heads,
+                                cfg.num_key_value_heads, rope_base, kb, 1.0f, pos_chunk, m, dtype);
+
+            // K/V cache write: one launch for all M sequences.
+            const void *kd[8], *vd[8], *ks[8], *vs[8];
+            int pos_eff_chunk[8];
+            const void *vb = blk->v_bias ? blk->v_bias->data.raw_data_gpu() : nullptr;
+            for (size_t s = 0; s < m; ++s) {
+                auto &cl = caches[base + s]->layers[li];
+                ensure_kv_capacity_gpu(cl, pos_i[base + s] + 1, kv_dim, dtype);
+                kd[s] = cl.k.raw_data_gpu();
+                vd[s] = cl.v.raw_data_gpu();
+                ks[s] = static_cast<const char *>(qkv_p) + s * ds.qkv_total * esz + hidden * esz;
+                vs[s] = static_cast<const char *>(qkv_p) + s * ds.qkv_total * esz + (hidden + kv_dim) * esz;
+                pos_eff_chunk[s] = pos_eff[base + s];
+                cl.current_len = pos_i[base + s] + 1;
+            }
+            hal::kv_write_batch_f16(kd, vd, ks, vs, vb, pos_i.data() + base, m, kv_dim);
+
+            // Batched GQA attention over the per-slot caches.
+            const void *Kp[8], *Vp[8];
+            for (size_t s = 0; s < m; ++s) {
+                auto &cl = caches[base + s]->layers[li];
+                Kp[s] = cl.k.raw_data_gpu();
+                Vp[s] = cl.v.raw_data_gpu();
+            }
+            hal::gqa_decode_attention_f16_batch(qkv_p, Kp, Vp, pos_eff_chunk, m, attn_p, (int)n_heads,
+                                                (int)cfg.num_key_value_heads, (int)(hidden / n_heads), (int)kv_dim,
+                                                (int)ds.qkv_total);
+
+            batch_qproj(blk->o_w, attn_p, down_p, true, ds, m);
+            hal::rmsnorm_residual_mixed(normed_p, hs, down_p, blk->post_attention_layernorm_weight->data.raw_data_gpu(),
+                                        hidden, m, eps, dtype, dtype);
+
+            batch_qproj(blk->gate_up_w, normed_p, gu_p, true, ds, m);
+            hal::swiglu_rows(act_p, gu_p, m, cfg.intermediate_size, dtype);
+            batch_qproj(blk->down_w, act_p, down_p, true, ds, m);
+            // MLP delta joins the residual stream unnormalized — the next
+            // layer's input_layernorm (or the final norm) consumes it.
+            hal::add_inplace_mixed(hs, down_p, hidden * m, hal::DType::Float32, dtype);
+        }
+
+        hal::rmsnorm_mixed(normed_p, hs, model.norm_weight()->data.raw_data_gpu(), hidden, m, eps, dtype);
+
+        // Logits for the whole chunk, then one D2H.
+        if (lm_quant) {
+            batch_qproj(*lq, normed_p, logits_p, false, ds, m);
+        } else {
+            core::blas::logits_gemv_mixed_cublas(normed_p, model.lm_head_fp16_t()->raw_data_gpu(), logits_p, m,
+                                                 cfg.vocab_size, hidden);
+        }
+        logits_host.resize(m * cfg.vocab_size);
+        CHECK_CUDA(cudaMemcpy(logits_host.data(), logits_p, m * cfg.vocab_size * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        for (size_t s = 0; s < m; ++s) {
+            core::Tensor t({1, cfg.vocab_size}, hal::DType::Float32);
+            std::memcpy(t.data(), logits_host.data() + s * cfg.vocab_size, cfg.vocab_size * sizeof(float));
+            out[base + s] = std::move(t);
+        }
+    }
+    return true;
+#else
+    (void)model;
+    (void)token_ids;
+    (void)positions;
+    (void)caches;
+    (void)out;
+    return false;
+#endif
+}
+
 #endif
 
 }  // namespace infer

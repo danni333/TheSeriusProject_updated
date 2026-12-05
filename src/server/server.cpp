@@ -366,16 +366,16 @@ void Server::maybe_create_gen_scheduler(LoadedModel &entry)
         spdlog::info("Continuous batching enabled: max_batch={}, max_waiting={}, slot_timeout_ms={}",
                      config_.max_batch, config_.max_waiting, config_.slot_timeout_ms);
         // Honest caveat: batched decode bypasses CUDA graphs and per-slot
-        // KV caches forfeit prefix reuse — measured ~5x slower than the
-        // serial graph path on GPU-resident models (see roadmap F4). The
-        // scheduler still buys latency fairness; fused M×1 kernels are
-        // the pending real win.
+        // KV caches forfeit prefix reuse. Full-offload quantized models
+        // take the fused M×1 path (F4a); anything else falls back to eager
+        // per-slot decode (~5x slower than the serial graph path, see
+        // roadmap F4). The scheduler still buys latency fairness.
         if (entry.llama->embed_tokens() && entry.llama->embed_tokens()->data.is_gpu()) {
             spdlog::warn(
-                "--max-batch {} on a GPU-resident model uses eager per-slot decode "
-                "(no CUDA graphs, no shared prefix cache) — expect lower throughput "
-                "than --max-batch 1; batching buys fairness, not speed, until "
-                "fused M×1 kernels land",
+                "--max-batch {} on a GPU-resident model bypasses CUDA graphs and "
+                "per-slot prefix reuse; fused batched decode applies when the "
+                "layout is eligible, eager per-slot decode otherwise — expect "
+                "lower peak throughput than --max-batch 1",
                 config_.max_batch);
         }
     }

@@ -1813,8 +1813,9 @@ std::vector<Tensor> llama_decode_batch(const model::LLaMAModel &model, const std
     // CUDA graphs are single-context (they embed one cache's KV pointers
     // and recapture on instance_id change) — with M caches they would
     // thrash, so the batch path always takes the EAGER GPU decoders.
-    // This API is the contract the server scheduler codes against; fused
-    // M×1 kernels land in a later phase.
+    // On full GPU offload it first tries the fused Mx1 path
+    // (llama_decode_batch_fused); anything ineligible falls through to the
+    // per-slot eager decoders.
     const size_t m = token_ids.size();
     SERIUS_CHECK(positions.size() == m && caches.size() == m,
                  "llama_decode_batch: token_ids/positions/caches size mismatch");
@@ -1827,6 +1828,10 @@ std::vector<Tensor> llama_decode_batch(const model::LLaMAModel &model, const std
         for (size_t i = 0; i < m; ++i) {
             out.push_back(llama_forward_single_token(model, token_ids[i], positions[i], caches[i]));
         }
+        return out;
+    }
+    if (ngpu == 0 && gpu_model &&
+        llama_decode_batch_fused(model, token_ids, positions, caches, out)) {
         return out;
     }
     const size_t hidden_dim = model.config().hidden_size;

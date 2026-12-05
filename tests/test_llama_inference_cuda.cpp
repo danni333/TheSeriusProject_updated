@@ -648,6 +648,112 @@ TEST_F(LLaMAInferenceCUDATest, DecodeBatchMatchesSerial) {
     }
 }
 
+TEST(DecodeBatchFusedRealGGUFTest, FusedMatchesSerialOnGPU) {
+    // F4a: llama_decode_batch_fused must produce the same logits as the
+    // per-slot eager CUDA decoder on a real quantized GGUF fully offloaded
+    // to the GPU. Env-gated like BatchedVsSequentialRealModel; also verifies
+    // the fused entry point reports itself eligible (otherwise the test
+    // would silently exercise only the fallback).
+    const char *env_path = nullptr;
+    size_t env_len = 0;
+    getenv_s(&env_len, nullptr, 0, "SERIUS_TEST_GGUF");
+    std::string env_buf;
+    if (env_len > 0) {
+        env_buf.resize(env_len);
+        getenv_s(&env_len, env_buf.data(), env_buf.size(), "SERIUS_TEST_GGUF");
+        env_path = env_buf.c_str();
+    }
+    const std::string gguf = env_path && env_path[0]
+        ? env_path
+        : "../models/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf";
+    if (!std::filesystem::exists(gguf)) { GTEST_SKIP() << "model file missing"; }
+#ifndef SERIUS_USE_CUDA
+    GTEST_SKIP() << "CUDA not enabled";
+#endif
+
+    const auto mc = serius::io::gguf_to_model_config(gguf);
+    ASSERT_GT(mc.vocab_size, 0u);
+    model::LLamaConfig cfg;
+    cfg.vocab_size = mc.vocab_size;
+    cfg.hidden_size = mc.d_model;
+    cfg.num_hidden_layers = mc.n_layers;
+    cfg.num_attention_heads = mc.n_heads;
+    cfg.num_key_value_heads = mc.n_kv_heads;
+    cfg.intermediate_size = mc.d_ff;
+    cfg.max_position_embeddings = mc.max_seq_len;
+    cfg.rope_theta = mc.rope_theta;
+    cfg.rms_norm_eps = mc.rms_norm_eps;
+
+    model::LLaMAModel model(cfg);
+    ASSERT_TRUE(serius::io::load_llama_weights_from_gguf_file(gguf, &model));
+    ASSERT_TRUE(offload_llama_model_to_gpu(model));
+    ASSERT_TRUE(model.embed_tokens()->data.is_gpu());
+
+    constexpr size_t kSeq = 8;
+    constexpr int kBatch = 3;
+    constexpr int kSteps = 3;
+
+    std::vector<std::vector<KVCache>> cache_pairs(2, std::vector<KVCache>(kBatch));
+    for (int p = 0; p < 2; ++p) {
+        for (int s = 0; s < kBatch; ++s) {
+            Tensor ids({kSeq});
+            for (size_t i = 0; i < kSeq; ++i) {
+                ids[i] = static_cast<float>(1000 + s * 37 + i * 11);
+            }
+            llama_forward_inference(model, ids, &cache_pairs[p][s]);
+        }
+    }
+
+    std::vector<int> cur_token(kBatch);
+    std::vector<size_t> cur_pos(kBatch, kSeq);
+    for (int s = 0; s < kBatch; ++s) cur_token[s] = 5000 + s * 101;
+
+    for (int step = 0; step < kSteps; ++step) {
+        // Eager per-slot reference: decode_batch with M=1 falls through to
+        // the single-token CUDA decoder — the exact path the fused kernels
+        // must reproduce (no CUDA graph, no batching).
+        std::vector<Tensor> serial;
+        for (int s = 0; s < kBatch; ++s) {
+            const std::vector<int> one_tok{cur_token[s]};
+            const std::vector<size_t> one_pos{cur_pos[s]};
+            std::vector<KVCache *> one_cache{&cache_pairs[0][s]};
+            auto r = llama_decode_batch(model, one_tok, one_pos, one_cache);
+            ASSERT_EQ(r.size(), 1u);
+            serial.push_back(std::move(r[0]));
+        }
+        std::vector<KVCache *> batch_ptrs;
+        for (int s = 0; s < kBatch; ++s) batch_ptrs.push_back(&cache_pairs[1][s]);
+        std::vector<core::Tensor> fused_out;
+        ASSERT_TRUE(llama_decode_batch_fused(model, cur_token, cur_pos, batch_ptrs, fused_out))
+            << "fused path reported ineligible at step " << step;
+        ASSERT_EQ(fused_out.size(), static_cast<size_t>(kBatch));
+
+        for (int s = 0; s < kBatch; ++s) {
+            ASSERT_EQ(fused_out[s].size(), serial[s].size());
+            double max_diff = 0.0;
+            int arg_s = 0, arg_b = 0;
+            for (size_t v = 1; v < fused_out[s].size(); ++v) {
+                const float a = serial[s][v], b = fused_out[s][v];
+                max_diff = std::max(max_diff, static_cast<double>(std::fabs(a - b)));
+                if (a > serial[s][arg_s]) arg_s = (int)v;
+                if (b > fused_out[s][arg_b]) arg_b = (int)v;
+            }
+            std::cerr << "[fused-gguf] step=" << step << " seq=" << s
+                      << " max_diff=" << max_diff << " argmax serial=" << arg_s
+                      << " fused=" << arg_b << "\n";
+            // FP16 GEMV reassociation vs the serial kernel: logits should
+            // agree closely and argmax must match exactly.
+            EXPECT_LT(max_diff, 0.05) << "seq " << s << " step " << step;
+            EXPECT_EQ(arg_s, arg_b) << "seq " << s << " step " << step;
+        }
+
+        for (int s = 0; s < kBatch; ++s) {
+            ++cur_pos[s];
+            cur_token[s] = (cur_token[s] + 17 + step) % cfg.vocab_size;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     // These tests exercise the CPU batched prefill path; it is opt-in at
     // runtime (ctest also sets it via ENVIRONMENT in tests/CMakeLists.txt).

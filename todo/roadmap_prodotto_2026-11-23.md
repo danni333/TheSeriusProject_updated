@@ -311,10 +311,39 @@ e embedde puntatori KV grezzi (graph_ctx distrutto su realloc KV);
   llama.cpp continuous batching) oppure graph-per-slot
   (throughput uguale al seriale, solo fairness migliore).
   TODO: (a) kernel batched M×1 per le proj quantized +
-  attention su KV multiple — lavoro grosso, multi-sessione;
-  (b) valutare se avvisare/disabilitare il scheduler su GPU
-  full-offload finché (a) non esiste — oggi `--max-batch>1`
-  su GPU è ~5x peggio del seriale.
+  attention su KV multiple — **FATTO (2026-12-05)**:
+  - `gemv_quant_vec_h_batch<M>` in `fused_kernels.cu` (kind 3-7,
+    M=2..8): i pesi quantizzati vengono letti UNA volta e applicati
+    a tutte le righe attivazione; stessa mappatura lane del kernel
+    single-seq.
+  - Kernel di supporto batch: `rope_bias_rows` (bias+RoPE+scale su
+    righe strided del blocco qkv), `kv_write_batch_f16` (K+V write
+    multi-cache con v_bias fuso), `gqa_decode_attention_f16_batch`
+    (una launch per M sequenze, cache KV per-slot), `swiglu_rows`.
+  - `llama_decode_batch_fused` in `llama_inference_cuda.cpp`:
+    orchestrazione M×1 completa (embed gather, per-layer
+    rmsnorm→qkv→rope→kv→attn→o→mlp, final norm, logits GEMV/BF16
+    cublas). Dispatch automatico in `llama_decode_batch` per modelli
+    full-offload idonei; qualunque layout non supportato (partial
+    offload, dtype != FP16, hook interpretabilità, pos > 4096,
+    pesi non quantizzati) ricade nel path eager per-slot.
+    Kill-switch: `SERIUS_NO_BATCH_GEMV=1`.
+  - Verifica: test `DecodeBatchFusedRealGGUFTest.FusedMatchesSerialOnGPU`
+    (q4_k_m 0.5B, 3 seq × 3 step) — max_diff ~0.02 sui logits,
+    argmax identici. Misura serve --max-batch 8, 8 req concorrenti:
+    150 tok/dominio → 4.92s eager vs 3.24s fused (**~1.5x**);
+    con 40 tok 2.83s vs 2.00s.
+  (b) **FATTO (2026-12-05, decisione: warn, non disable)** —
+  `Server::maybe_create_gen_scheduler` emette `spdlog::warn`
+  esplicito quando `max_batch>1` e il modello risiede su GPU
+  (embed_tokens su device GPU → copre full offload e partial
+  offload, entrambi eager nel batch path); messaggio cita il
+  ~5x slowdown misurato e suggerisce `--max-batch 1`.
+  Decisione: il scheduler resta attivo perché compra fairness
+  di latenza tra richieste concorrenti anche se costa
+  throughput — disabilitarlo di default romperebbe chi ci fa
+  affidamento per la concorrenza. CAVEAT documentato in
+  `--max-batch --help` e `docs/cli-reference.md`.
 - **F5 — Hardening** — **FATTO (2026-12-05)**:
   - `InferenceMetrics` (`metrics.{h,cpp}`): aggiunti gauge atomici lock-free `llm_scheduler_running_slots`, `llm_scheduler_waiting_slots` e contatori `llm_requests_cancelled_total`, `llm_requests_timed_out_total`, `llm_requests_rejected_total`, più `on_token_generated` ora chiamato in `LlamaGenScheduler::accept_token`. Esposti sia in Prometheus text sia in `GET /metrics` JSON.
   - `LlamaGenScheduler` (`gen_scheduler.{h,cpp}`): timeout per-slot (`--slot-timeout` / `GenParams::timeout_ms` / `"timeout_ms"` JSON), check cancellazione/scadenza pre-admit (salta `prefill_llama`), guard `max_new_tokens == 0`, double-finish guard, `gen_slot_result(..., timeout_ms)`.

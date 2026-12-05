@@ -57,7 +57,7 @@ serius serve [OPTIONS]
 | `--ui` | | Web UI directory | `ui` |
 | `--health-port` | | Dedicated port for `/health` and `/metrics` (`0` = disabled) | `0` |
 | `--ws-port` | | WebSocket port for streaming chat (`0` = disabled) | `0` |
-| `--max-batch` | | Continuous batching: max concurrent decoding slots per model (`1` = off) | `1` |
+| `--max-batch` | | Continuous batching: max concurrent decoding slots per model (`1` = off). On GPU-resident models decode bypasses CUDA graphs and per-slot prefix reuse; full-offload quantized models take the fused M×1 batched path (F4a), anything else falls back to eager per-slot decode. Batching buys latency fairness; peak single-stream throughput stays higher with `--max-batch 1` | `1` |
 | `--max-waiting` | | Continuous batching: max queued waiting requests per model | `64` |
 | `--slot-timeout` | | Per-request timeout in ms for batched mode (`0` = disabled) | `0` |
 | `--guardrails` | | Enable phrase-based input/output guardrails | `false` |
