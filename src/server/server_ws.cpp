@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "gen_scheduler.h"
 #include "server_internal.h"
 
 #if defined(_WIN32)
@@ -573,12 +574,32 @@ void Server::handle_ws_request(uintptr_t client_fd, const std::string &body_str)
     };
     sink.is_writable = [&sink_alive]() { return sink_alive.load(); };
 
-    std::lock_guard<std::mutex> lock(inference_mutex_);
+    std::unique_lock<std::mutex> lock(inference_mutex_);
     auto t_start = std::chrono::steady_clock::now();
     metrics_->on_request_start();
     try {
         LoadedModel *lm = find_model(requested_model);
-        if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
+        std::shared_ptr<GenSlot> slot;
+        if (lm && lm->llama && lm->tokenizer && lm->kv_cache && lm->scheduler) {
+            GenParams gp;
+            gp.max_new_tokens = max_new;
+            gp.temperature = temp;
+            gp.top_k = top_k;
+            gp.top_p = top_p;
+            gp.seed = seed;
+            gp.stop = stop;
+            gp.prepend_bos = !is_chatml;
+            gp.stream = true;
+            gp.req_id = req_id;
+            gp.model_name = requested_model;
+            slot = lm->scheduler->submit(prompt, gp);
+            if (!slot) throw std::runtime_error("generation queue is full");
+        }
+        if (slot) {
+            // Batched path: consume outside inference_mutex_.
+            lock.unlock();
+            gen_slot_stream(slot, sink);
+        } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache, req_id,
                          requested_model, sink, metrics_.get(), &lm->cached_token_ids, !is_chatml, stop);
         } else if (lm && lm->transformer && lm->tokenizer) {

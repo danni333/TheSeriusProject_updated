@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -25,10 +26,14 @@ namespace infer {
 struct KVCache;
 }
 class BPETokenizer;
+namespace rag {
+class RAGRetriever;
+}
 
 namespace server {
 
 class InferenceMetrics;
+class LlamaGenScheduler;
 
 struct ServerConfig
 {
@@ -50,8 +55,10 @@ struct ServerConfig
     /// GPU backend for the loaded LLaMA model: auto = plan from model size vs
     /// free VRAM, cpu = never offload, cuda = require GPU (warn if it can't fit).
     enum class GpuMode { kAuto, kCpu, kCuda } gpu_mode = GpuMode::kAuto;
-    /// Partial GPU offload (--gpu-layers N): leading N blocks on GPU, rest
-    /// CPU. <= 0 disables; >= layer count falls back to the full offload.
+    /// Partial GPU offload (--gpu-layers): < 0 (default) = auto — largest
+    /// leading-layer prefix that fits free VRAM when the full model
+    /// doesn't; 0 = never partial; N > 0 = force N leading blocks on GPU,
+    /// rest CPU. N >= layer count falls back to the full offload.
     int gpu_layers = -1;
     /// Enable phrase-based guardrails on /v1/chat/completions: user input
     /// matching a phrase is rejected with 400; model output matching a
@@ -64,6 +71,33 @@ struct ServerConfig
     /// /v1/chat/completions) and receive SSE payloads as WS text messages.
     /// 0 = disabled.
     uint16_t ws_port = 0;
+    /// Continuous batching (--max-batch N): up to N concurrent generation
+    /// slots per LLaMA model, decoded together through llama_decode_batch.
+    /// 1 = legacy serialized path (default, zero behavior change).
+    size_t max_batch = 1;
+    /// Maximum queued waiting requests per model before returning 503.
+    size_t max_waiting = 64;
+    /// Default per-slot generation timeout in milliseconds (0 = unlimited).
+    uint64_t slot_timeout_ms = 0;
+
+    /// Experimental RAG (requires SERIUS_EXPERIMENTAL_RAG=ON): enables the
+    /// /v1/rag/* endpoints and per-request "rag" retrieval in
+    /// /v1/chat/completions. The index persists at rag_index_path.
+    bool rag_enabled = false;
+    std::string rag_index_path = "serius_rag.index";
+    /// Embedding dim; must match the injected embedder output (probed by
+    /// the CLI when --rag-embed-model is used). Hash fallback otherwise.
+    size_t rag_embedding_dim = 768;
+    size_t rag_chunk_size = 1200;
+    size_t rag_chunk_overlap = 150;
+    int rag_top_k = 5;
+    float rag_threshold = 0.5f;
+    bool rag_hybrid = true;
+    /// Embedder hooks injected by the host process (e.g. `serius serve`
+    /// wires hub::EmbeddingManager here). Empty = deterministic hash
+    /// fallback, which carries no semantic signal.
+    std::function<std::vector<float>(const std::string &)> rag_doc_embed_fn;
+    std::function<std::vector<float>(const std::string &)> rag_query_embed_fn;
 };
 
 /// A model loaded into the server's registry, keyed by name.
@@ -83,6 +117,10 @@ struct LoadedModel
     /// Token ids currently materialized in kv_cache (prompt + generated),
     /// used for prefix reuse across chat turns. Empty = cache cold.
     std::vector<TokenId> cached_token_ids;
+    /// Continuous-batching scheduler (max_batch > 1, llama models only).
+    /// When set, ALL generation for this model must go through it — the
+    /// scheduler thread owns inference; kv_cache above stays unused.
+    std::unique_ptr<LlamaGenScheduler> scheduler;
     LoadedModel() = default;
     LoadedModel(LoadedModel &&) = default;
     LoadedModel &operator=(LoadedModel &&) = default;
@@ -165,6 +203,9 @@ class Server
     /// Offload a LLaMA model to GPU when it fits; logs and stays on CPU
     /// otherwise. No-op for non-LLaMA or when gpu_mode is kCpu.
     void maybe_offload_to_gpu(model::LLaMAModel &model);
+    /// Create the continuous-batching scheduler for a freshly loaded
+    /// LLaMA model when config_.max_batch > 1.
+    void maybe_create_gen_scheduler(LoadedModel &entry);
 
     uint16_t port_;
     std::string host_;
@@ -190,6 +231,13 @@ class Server
     /// Registry name of the most recent successful load_model() call.
     std::string last_loaded_name_;
     std::unique_ptr<InferenceMetrics> metrics_;
+#ifdef SERIUS_EXPERIMENTAL_RAG
+    /// RAG retriever, created in setup_routes() when config_.rag_enabled.
+    /// rag_mutex_ serializes access: the injected embedder may not be
+    /// thread-safe and BM25/index mutation must not interleave.
+    std::unique_ptr<rag::RAGRetriever> rag_;
+    mutable std::mutex rag_mutex_;
+#endif
     /// Phrase blocklist applied to chat inputs/outputs when
     /// ServerConfig::enable_guardrails is set.
     safety::Guardrails guardrails_;

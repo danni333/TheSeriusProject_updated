@@ -19,38 +19,27 @@ QuantizedBlock quantize_block(const float *data, size_t count)
         x_max = std::max(x_max, data[i]);
     }
 
-    // Handle degenerate case where all values are the same
-    if (x_max == x_min) {
-        block.scale = 1.0f;
-        block.zero_point = 0;
-        // All values quantize to the same thing
-        size_t packed_count = (count + 1) / 2;
-        block.packed.resize(packed_count, 0);
-        return block;
-    }
-
-    // Asymmetric quantization to [0, 15]
-    block.scale = (x_max - x_min) / 15.0f;
+    // Choose (scale, zero_point) covering [x_min, x_max]. The quantize
+    // grid must match dequantize_block: q = clamp(round(x/scale + zp)).
+    // The old code quantized with (x - x_min)/scale while dequantizing
+    // with (q - zp)*scale — inconsistent whenever zp was clamped or
+    // rounded (all same-sign blocks lost ~x_min of accuracy, constant
+    // blocks dequantized to 0).
+    choose_int4_params(x_min, x_max, block.scale, block.zero_point);
     float inv_scale = 1.0f / block.scale;
-
-    // Compute zero_point: q = round((x - x_min) / scale)
-    // so zero_point corresponds to x = 0 → zp = round(-x_min / scale)
-    // but clamped to [0, 15]
-    int zp = static_cast<int>(std::round(-x_min * inv_scale));
-    zp = std::max(0, std::min(15, zp));
-    block.zero_point = static_cast<uint8_t>(zp);
+    const float zp = static_cast<float>(block.zero_point);
 
     // Quantize and pack
     size_t packed_count = (count + 1) / 2;
     block.packed.resize(packed_count);
 
     for (size_t i = 0; i < count; i += 2) {
-        int q0 = static_cast<int>(std::round((data[i] - x_min) * inv_scale));
+        int q0 = static_cast<int>(std::round(data[i] * inv_scale + zp));
         q0 = std::max(0, std::min(15, q0));
 
         int q1 = 0;
         if (i + 1 < count) {
-            q1 = static_cast<int>(std::round((data[i + 1] - x_min) * inv_scale));
+            q1 = static_cast<int>(std::round(data[i + 1] * inv_scale + zp));
             q1 = std::max(0, std::min(15, q1));
         }
 

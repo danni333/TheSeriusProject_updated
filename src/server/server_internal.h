@@ -7,6 +7,7 @@
 #include <httplib.h>
 
 #include <cstdint>
+#include <deque>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -70,6 +71,95 @@ core::Tensor prefill_llama(const model::LLaMAModel &model, const std::vector<Tok
                            std::vector<TokenId> *kv_ids);
 
 nlohmann::json logprob_entry_to_json(const TokenLogprob &e);
+
+// Shared generation helpers (implemented in server_generation.cpp), also
+// used by the continuous-batching scheduler.
+std::string sanitize_utf8(const std::string &s);
+size_t find_stop_seq(const std::string &text, const std::vector<std::string> &stops);
+bool is_stop_token(const BPETokenizer &tokenizer, int next_id, const std::string &tok_str);
+void apply_openai_penalties(core::Tensor &logits, const std::vector<float> &counts, float frequency_penalty,
+                            float presence_penalty);
+int sample_next_token(const infer::Sampler &sampler, core::Tensor &logits, const std::vector<float> *counts,
+                      float frequency_penalty, float presence_penalty);
+TokenLogprob make_logprob_entry(const core::Tensor &logits, int chosen, int top_k, float temperature,
+                                BPETokenizer &tokenizer);
+
+/// OpenAI `response_format` support. json_object/json_schema are enforced
+/// as a prompt hint + output validation with one retry (non-streaming);
+/// there is no grammar-constrained decoder, so json_schema compliance is
+/// best-effort, not guaranteed.
+struct ResponseFormat
+{
+    enum class Kind
+    {
+        None,
+        JsonObject,
+        JsonSchema
+    };
+    Kind kind = Kind::None;
+    std::string hint;
+};
+
+/// Parse the `response_format` request field. Returns false and fills `err`
+/// on an unsupported/invalid type.
+bool parse_response_format(const nlohmann::json &body, ResponseFormat &out, std::string &err);
+
+/// Apply the JSON hint to a chat request body: injects a system message
+/// when the transcript renders as ChatML, appends the hint to the rendered
+/// prompt otherwise. `body` is not modified.
+std::string prompt_with_response_format(const nlohmann::json &body, bool chatml, const ResponseFormat &rf);
+
+/// True when `text` is usable JSON output: parses successfully (after
+/// stripping markdown fences); for json_object it must be a JSON object.
+bool json_output_valid(const std::string &text, bool require_object);
+
+/// Prompt suffix asking the model to correct a non-JSON previous answer.
+std::string json_retry_suffix(bool chatml);
+
+/// Incremental SSE formatter for chat.completion.chunk streams: owns the
+/// stop-sequence holdback, UTF-8 emit buffering and per-token logprob
+/// alignment that used to live inside stream_llama. Shared by the
+/// synchronous path and the continuous-batching scheduler so both emit
+/// byte-identical chunks.
+class ChatSseFormatter
+{
+   public:
+    ChatSseFormatter(std::string req_id, std::string model_name, std::vector<std::string> stop,
+                     bool include_usage, bool want_logprobs);
+
+    /// The opening role-assistant chunk.
+    std::string intro() const;
+
+    /// Feed one ACCEPTED generated token (EOS/stop tokens are filtered by
+    /// the caller). `lp` is its logprob entry or nullptr. Returns the SSE
+    /// chunk to emit now ("" when holdback/UTF-8 buffering withheld it).
+    /// Sets stopped() when a stop sequence truncated the output.
+    std::string feed(const std::string &tok_str, const TokenLogprob *lp);
+
+    bool stopped() const { return stopped_; }
+    size_t completion_tokens() const { return completion_tokens_; }
+
+    /// Flush held-back text, then emit finish chunk + optional usage chunk
+    /// + [DONE]. Returns the concatenated SSE payload.
+    std::string finish(const char *finish_reason, size_t prompt_tokens);
+
+   private:
+    /// Wrap `text` (already emitted bytes) into a delta chunk, attaching
+    /// any logprob entries fully covered by it. "" when text is empty.
+    std::string delta_chunk(const std::string &text);
+
+    std::string req_id_;
+    std::string model_name_;
+    int64_t created_ = 0;
+    std::vector<std::string> stop_;
+    size_t holdback_ = 0;
+    bool include_usage_ = false;
+    bool want_logprobs_ = false;
+    std::string pending_;
+    std::deque<std::pair<std::string, TokenLogprob>> lp_pending_;
+    size_t completion_tokens_ = 0;
+    bool stopped_ = false;
+};
 
 GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const std::string &prompt,
                                 size_t max_new_tokens, const infer::Sampler &sampler, infer::KVCache &cache,

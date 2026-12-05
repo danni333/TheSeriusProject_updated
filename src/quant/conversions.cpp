@@ -5,35 +5,63 @@
 namespace serius {
 namespace quant {
 
-// FP32 to FP16 (IEEE 754)
+// FP32 to FP16 (IEEE 754, round-to-nearest-even)
 uint16_t float_to_half(float f)
 {
     uint32_t x;
     std::memcpy(&x, &f, 4);
 
-    uint32_t sign = (x >> 16) & 0x8000;
-    uint32_t exp = (x >> 23) & 0xFF;
-    uint32_t mantissa = x & 0x7FFFFF;
+    const uint32_t sign = (x >> 16) & 0x8000;
+    const uint32_t exp = (x >> 23) & 0xFF;
+    const uint32_t man = x & 0x7FFFFF;
 
-    if (exp == 0) {
-        // Zero or subnormal
-        return static_cast<uint16_t>(sign);
-    } else if (exp == 255) {
+    if (exp == 255) {
         // Infinity or NaN
-        return static_cast<uint16_t>(sign | 0x7C00 | (mantissa ? 0x0200 : 0));
-    } else {
-        // Normalized
-        int new_exp = static_cast<int>(exp) - 127 + 15;
-        if (new_exp >= 31) {
-            // Overflow to infinity
-            return static_cast<uint16_t>(sign | 0x7C00);
-        } else if (new_exp <= 0) {
-            // Underflow to zero
+        return static_cast<uint16_t>(sign | 0x7C00 | (man ? 0x0200 : 0));
+    }
+    if (exp == 0) {
+        // FP32 zero/subnormal: far below the smallest FP16 subnormal
+        return static_cast<uint16_t>(sign);
+    }
+
+    int half_exp = static_cast<int>(exp) - 127 + 15;
+
+    if (half_exp >= 31) {
+        // Overflow to infinity
+        return static_cast<uint16_t>(sign | 0x7C00);
+    }
+
+    if (half_exp <= 0) {
+        // FP16 subnormal or underflow: round the 24-bit significand into
+        // the subnormal field instead of flushing (flushes only below
+        // ~2^-25, where the result is below half of the min subnormal).
+        const int s = 126 - static_cast<int>(exp);  // >= 14 here
+        if (s >= 25) {
             return static_cast<uint16_t>(sign);
-        } else {
-            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(new_exp) << 10) | (mantissa >> 13));
+        }
+        const uint32_t sig = 0x800000u | man;
+        uint32_t q = sig >> s;
+        const uint32_t rem = sig & ((1u << s) - 1u);
+        const uint32_t halfway = 1u << (s - 1);
+        if (rem > halfway || (rem == halfway && (q & 1u))) {
+            ++q;  // q == 0x400 is the min-normal encoding, still valid
+        }
+        return static_cast<uint16_t>(sign | q);
+    }
+
+    // Normalized: round mantissa 23 -> 10 bits, ties-to-even.
+    uint32_t hman = man >> 13;
+    const uint32_t rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u))) {
+        ++hman;
+        if (hman == 0x400u) {  // mantissa carried into the exponent
+            hman = 0;
+            if (++half_exp >= 31) {
+                return static_cast<uint16_t>(sign | 0x7C00);
+            }
         }
     }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(half_exp) << 10) | hman);
 }
 
 // FP16 to FP32

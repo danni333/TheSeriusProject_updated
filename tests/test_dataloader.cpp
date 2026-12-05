@@ -93,6 +93,9 @@ TEST_F(DataLoaderTest, Stopper)
     DataLoader loader(tokenizer, 1, 4, 1);
     loader.load_files({"test_data1.txt"});
     loader.stop();
+
+    // A stopped loader must return no batch even though tokens are available
+    EXPECT_FALSE(loader.next_batch().has_value());
 }
 }  // namespace test
 }  // namespace serius

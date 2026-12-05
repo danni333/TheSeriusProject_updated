@@ -99,6 +99,25 @@ core::Tensor llama_forward_inference_last(const model::LLaMAModel &model, const 
 core::Tensor llama_forward_single_token(const model::LLaMAModel &model, int token_id, size_t pos,
                                         KVCache *cache = nullptr);
 
+/// Decode one step for M sequences at once (continuous batching primitive).
+/// Each sequence supplies its own token, position and KVCache; returns one
+/// logits tensor [1, vocab_size] per sequence, in input order.
+/// v1 runs the single-token path per sequence — the contract is stable,
+/// fused batched kernels are a later optimization.
+std::vector<core::Tensor> llama_decode_batch(const model::LLaMAModel &model, const std::vector<int> &token_ids,
+                                             const std::vector<size_t> &positions, std::vector<KVCache *> &caches);
+
+/// Programmatic kill-switch for the CUDA decode graph. CUDA graphs embed a
+/// single KVCache's device pointers, so the continuous-batching scheduler
+/// (many KV caches, interleaved decode) must run eager. Reference-counted:
+/// each scheduler acquires on construction and releases on destruction, so
+/// coexisting schedulers/models stay correct. set() is a simple override.
+/// No-ops on non-CUDA builds.
+void llama_set_decode_no_graph(bool disabled);
+bool llama_decode_graphs_disabled();
+void llama_decode_graphs_disable();
+void llama_decode_graphs_enable();
+
 /// Offload a LLaMA model to the GPU: FP16 weights, transposed lm_head copies,
 /// packed quantized weights upload, and cuBLAS/prefill warmup.
 /// Returns true when the model was moved; false when CUDA is unavailable at
@@ -167,6 +186,16 @@ bool offload_llama_model_partial(model::LLaMAModel &model, size_t n_layers);
 /// Number of leading layers offloaded by offload_llama_model_partial
 /// (0 = no partial offload). Consulted by the inference dispatch.
 size_t partial_gpu_layers(const model::LLaMAModel &model);
+
+/// Largest leading-layer count whose estimated partial-offload footprint
+/// fits in free VRAM with the same safety margin as plan_llama_gpu_offload.
+/// Returns 0 when CUDA is unavailable or not even one layer fits.
+/// Intended as the fallback when the full model does not fit.
+size_t plan_partial_gpu_layers(const model::LLaMAModel &model);
+
+/// Raw estimated VRAM bytes for partial offload of the first `n_layers`
+/// blocks (before the safety margin applied by plan_partial_gpu_layers).
+size_t estimate_partial_gpu_bytes(const model::LLaMAModel &model, size_t n_layers);
 
 }  // namespace infer
 }  // namespace serius

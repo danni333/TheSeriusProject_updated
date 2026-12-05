@@ -159,10 +159,11 @@ uint16_t f32_to_f16_rn(float f)
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | hm);
 }
 
-/// Inverse of gguf_export's unpermute_qk_rows: HF [out][in] row-major ->
-/// GGUF RoPE-interleaved row order (used by the "llama" arch family).
-/// For each head, GGUF row src(s) receives HF row s, where
-/// src(s) = s/2 (even s) or (s-1)/2 + half (odd s).
+/// HF [out][in] row-major -> GGUF RoPE-interleaved row order (llama arch).
+/// Matches hf_llama_loader::unpermute_gguf_rope_heads: within each head,
+/// GGUF keeps adjacent RoPE pairs — GGUF[2j] = HF[j],
+/// GGUF[2j+1] = HF[j + head_dim/2]. For each HF row s the GGUF slot is
+/// p(s) = 2s (s < half) or 2(s-half)+1 (s >= half).
 void permute_qk_rows_gguf(float *data, size_t out_dim, size_t in_dim, size_t head_dim)
 {
     if (head_dim < 2 || (head_dim % 2) != 0 || out_dim % head_dim != 0) {
@@ -175,7 +176,7 @@ void permute_qk_rows_gguf(float *data, size_t out_dim, size_t in_dim, size_t hea
         float *base = data + h * head_dim * in_dim;
         std::memcpy(src_rows.data(), base, src_rows.size() * sizeof(float));
         for (size_t s = 0; s < head_dim; ++s) {
-            const size_t dst_local = ((s & 1) == 0) ? (s / 2) : ((s - 1) / 2 + half);
+            const size_t dst_local = (s < half) ? (2 * s) : (2 * (s - half) + 1);
             std::memcpy(base + dst_local * in_dim, src_rows.data() + s * in_dim, in_dim * sizeof(float));
         }
     }

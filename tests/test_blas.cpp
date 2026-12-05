@@ -125,6 +125,119 @@ TEST(BlasTest, MatVec)
     EXPECT_FLOAT_EQ(y[2], 6.0f);
 }
 
+TEST(BlasTest, MatmulTransposedOperand)
+{
+    // C = A * B^T where B is stored transposed: Bt is (N,K)=(2,3) and
+    // B = Bt.transpose() is a non-contiguous (K,N)=(3,2) view. Exercises the
+    // contiguous() fallback in the dispatch path.
+    Tensor A({2, 3});
+    Tensor Bt({2, 3});
+    Tensor C({2, 2});
+    C.zeros();
+
+    // A = [[1,2,3],[4,5,6]]
+    for (size_t i = 0; i < 2; ++i)
+        for (size_t j = 0; j < 3; ++j)
+            A.at(i, j) = static_cast<float>(i * 3 + j + 1);
+
+    // B (K,N) = [[1,0],[0,1],[1,1]]  ->  Bt (N,K) = B^T = [[1,0,1],[0,1,1]]
+    Bt.at(0, 0) = 1; Bt.at(0, 1) = 0; Bt.at(0, 2) = 1;
+    Bt.at(1, 0) = 0; Bt.at(1, 1) = 1; Bt.at(1, 2) = 1;
+
+    Tensor B = Bt.transpose();
+    ASSERT_FALSE(B.is_contiguous());
+
+    matmul(A, B, C);
+    C.syncToHost();
+
+    // C = [[4,5],[10,11]]
+    EXPECT_FLOAT_EQ(C.at(0, 0), 4.0f);
+    EXPECT_FLOAT_EQ(C.at(0, 1), 5.0f);
+    EXPECT_FLOAT_EQ(C.at(1, 0), 10.0f);
+    EXPECT_FLOAT_EQ(C.at(1, 1), 11.0f);
+}
+
+TEST(BlasTest, BatchedMatmul)
+{
+    // Two independent 2x2 products in one call.
+    Tensor A({2, 2, 2});
+    Tensor B({2, 2, 2});
+    Tensor C({2, 2, 2});
+    C.zeros();
+
+    // batch 0: A = I, B = I  -> C = I
+    A.at(0, 0, 0) = 1; A.at(0, 1, 1) = 1;
+    B.at(0, 0, 0) = 1; B.at(0, 1, 1) = 1;
+    // batch 1: A = 2I, B = 3I -> C = 6I
+    A.at(1, 0, 0) = 2; A.at(1, 1, 1) = 2;
+    B.at(1, 0, 0) = 3; B.at(1, 1, 1) = 3;
+
+    batched_matmul(A, B, C);
+    C.syncToHost();
+
+    EXPECT_FLOAT_EQ(C.at(0, 0, 0), 1.0f);
+    EXPECT_FLOAT_EQ(C.at(0, 1, 1), 1.0f);
+    EXPECT_FLOAT_EQ(C.at(0, 0, 1), 0.0f);
+    EXPECT_FLOAT_EQ(C.at(1, 0, 0), 6.0f);
+    EXPECT_FLOAT_EQ(C.at(1, 1, 1), 6.0f);
+    EXPECT_FLOAT_EQ(C.at(1, 0, 1), 0.0f);
+}
+
+TEST(BlasTest, BatchedMatmulBroadcastB)
+{
+    // B given as shared 2D (K,N) is broadcast across the batch.
+    Tensor A({2, 2, 2});
+    Tensor B({2, 2});
+    Tensor C({2, 2, 2});
+    C.zeros();
+
+    // A batch b = (b+1) * I ; shared B = I -> C batch b = (b+1) * I
+    A.at(0, 0, 0) = 1; A.at(0, 1, 1) = 1;
+    A.at(1, 0, 0) = 2; A.at(1, 1, 1) = 2;
+    B.at(0, 0) = 1; B.at(1, 1) = 1;
+
+    batched_matmul(A, B, C);
+    C.syncToHost();
+
+    EXPECT_FLOAT_EQ(C.at(0, 0, 0), 1.0f);
+    EXPECT_FLOAT_EQ(C.at(1, 0, 0), 2.0f);
+    EXPECT_FLOAT_EQ(C.at(1, 1, 1), 2.0f);
+}
+
+TEST(BlasTest, BatchedMatmulShapeMismatchThrows)
+{
+    Tensor A({2, 2, 2});
+    Tensor B({3, 2, 2});  // wrong batch count
+    Tensor C({2, 2, 2});
+    EXPECT_THROW(batched_matmul(A, B, C), std::invalid_argument);
+
+    Tensor B2({2, 3, 2});  // wrong inner dim (K=3 != A's K=2)
+    EXPECT_THROW(batched_matmul(A, B2, C), std::invalid_argument);
+}
+
+TEST(BlasTest, MatvecT)
+{
+    // y = W * x, W is [N,K] row-major, x is [K].
+    const size_t N = 3, K = 4;
+    float W[N * K] = {1, 2, 3, 4,
+                      0, 1, 0, 1,
+                      2, 0, 2, 0};
+    float x[K] = {1, -1, 2, 0.5f};
+    float y[N] = {0};
+
+    matvec_t(W, x, y, N, K);
+
+    // Reference computed independently
+    for (size_t n = 0; n < N; ++n) {
+        float ref = 0.0f;
+        for (size_t k = 0; k < K; ++k) ref += W[n * K + k] * x[k];
+        EXPECT_NEAR(y[n], ref, 1e-6f) << "row " << n;
+    }
+    EXPECT_NEAR(y[0], 1 - 2 + 6 + 2, 1e-6f);
+    EXPECT_NEAR(y[1], 0 - 1 + 0 + 0.5f, 1e-6f);
+    EXPECT_NEAR(y[2], 2 + 0 + 4 + 0, 1e-6f);
+}
+
 TEST(BlasTest, ElementWiseAdd)
 {
     Tensor A({2, 2});

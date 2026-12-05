@@ -325,9 +325,10 @@ TEST(StressRunnerTest, RampBasic) {
     EXPECT_GT(result.total_requests, 0);
     EXPECT_EQ(result.total_errors, 0);
     EXPECT_FLOAT_EQ(result.error_rate, 0.0f);
+    // Every request the runner issued must have reached the mock server
+    EXPECT_EQ(result.total_requests, static_cast<size_t>(mock.request_count()));
     // One timeline entry per ramp step (users 1 and 2)
     EXPECT_EQ(result.tps_timeline.size(), 2u);
-    EXPECT_GT(mock.request_count(), 0);
 }
 
 TEST(StressRunnerTest, SoakNoLeakStable) {
@@ -346,6 +347,7 @@ TEST(StressRunnerTest, SoakNoLeakStable) {
     EXPECT_GT(result.total_requests, 0);
     EXPECT_EQ(result.total_errors, 0);
     EXPECT_FLOAT_EQ(result.error_rate, 0.0f);
+    EXPECT_EQ(result.total_requests, static_cast<size_t>(mock.request_count()));
     EXPECT_GT(result.avg_tps, 0.0f);
     EXPECT_FALSE(result.tps_timeline.empty());
 }
@@ -368,6 +370,7 @@ TEST(StressRunnerTest, SpikeRecovery) {
     // Mock server never fails: recovery phase must produce zero errors
     EXPECT_EQ(result.total_errors, 0);
     EXPECT_FLOAT_EQ(result.error_rate, 0.0f);
+    EXPECT_EQ(result.total_requests, static_cast<size_t>(mock.request_count()));
     EXPECT_GT(result.avg_tps, 0.0f);
 }
 

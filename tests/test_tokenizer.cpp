@@ -21,7 +21,14 @@ TEST(TokenizerTest, TrainAndEncode)
     tokenizer.train(text, 265);  // Add some merges
 
     auto ids = tokenizer.encode("abac");
+    EXPECT_FALSE(ids.empty());
     EXPECT_LT(ids.size(), 4);  // Should have merged some
+    for (int id : ids) {
+        EXPECT_GE(id, 0);
+        EXPECT_LT(id, tokenizer.vocab_size());
+    }
+    // Encoding must be deterministic
+    EXPECT_EQ(tokenizer.encode("abac"), ids);
 
     std::string decoded = tokenizer.decode(ids);
     EXPECT_EQ(decoded, "abac");

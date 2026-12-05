@@ -47,6 +47,24 @@ namespace infer {
 
 using core::Tensor;
 
+// Programmatic graph kill-switch for the continuous-batching scheduler:
+// CUDA graphs embed ONE KVCache's pointers, so multi-slot decode must run
+// eager. Reference-counted so concurrent schedulers/models compose;
+// SERIUS_NO_GRAPH remains the env-level override.
+static std::atomic<int> g_decode_no_graph{0};
+bool llama_decode_graphs_disabled() { return g_decode_no_graph.load(std::memory_order_relaxed) > 0; }
+void llama_set_decode_no_graph(bool v)
+{
+    g_decode_no_graph.store(v ? 1 : 0, std::memory_order_relaxed);
+}
+void llama_decode_graphs_disable() { g_decode_no_graph.fetch_add(1, std::memory_order_relaxed); }
+void llama_decode_graphs_enable()
+{
+    int cur = g_decode_no_graph.load(std::memory_order_relaxed);
+    while (cur > 0 && !g_decode_no_graph.compare_exchange_weak(cur, cur - 1,
+                                                             std::memory_order_relaxed)) {
+    }
+}
 // Non-empty env check: getenv_s on MSVC, getenv elsewhere.
 [[maybe_unused]] static bool env_nonempty(const char *name)
 {
@@ -57,6 +75,9 @@ using core::Tensor;
     const char *v = std::getenv(name);
     return v != nullptr && v[0] != '\0';
 #endif
+}
+static bool graphs_disabled() {
+    return env_nonempty("SERIUS_NO_GRAPH") || llama_decode_graphs_disabled();
 }
 
 [[maybe_unused]] static size_t get_dtype_size(hal::DType dtype)
@@ -844,6 +865,8 @@ struct GraphDecodeCtx
     int *tid_gpu = nullptr;  // aliases into io_gpu
     int *pos_gpu = nullptr;
     uint64_t cache_inst = 0;  // KVCache::instance_id the graph was captured for
+    size_t n_gpu = 0;         // 0 = full-model decode graph; >0 = partial-offload prefix
+    float *hidden_host = nullptr;  // pinned D2H target for prefix graphs
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     cudaStream_t cap_stream = nullptr;
@@ -926,13 +949,19 @@ void graph_ctx_destroy(GraphDecodeCtx &c)
     c.model = nullptr;
     c.cache = nullptr;
     c.cache_inst = 0;
+    c.n_gpu = 0;
+    if (c.hidden_host) {
+        cudaFreeHost(c.hidden_host);
+        c.hidden_host = nullptr;
+    }
 }
 
 // Issues the full decode step on stream `s`. All pos/token dependence goes
 // through ctx.tid_gpu / ctx.pos_gpu on device; no host-side pos math, no
 // allocations, no synchronization — capture-safe. Only the quantized FP16
 // path is supported (eligibility is checked by the caller).
-void issue_decode_graph(GraphDecodeCtx &ctx, const model::LLaMAModel &model, KVCache *cache, cudaStream_t s)
+void issue_decode_graph(GraphDecodeCtx &ctx, const model::LLaMAModel &model, KVCache *cache, cudaStream_t s,
+                            size_t n_gpu = 0)
 {
     const auto &cfg = model.config();
     const auto &layers = model.layers();
@@ -980,7 +1009,8 @@ void issue_decode_graph(GraphDecodeCtx &ctx, const model::LLaMAModel &model, KVC
     // RMSNorm (this layer's input norm, or the final norm after the loop), so
     // each residual add costs zero extra launches.
     const void *pending_delta = nullptr;
-    for (size_t layer_idx = 0; layer_idx < layers.size(); ++layer_idx) {
+    const size_t n_run = (n_gpu > 0 && n_gpu < layers.size()) ? n_gpu : layers.size();
+    for (size_t layer_idx = 0; layer_idx < n_run; ++layer_idx) {
         const auto *blk = layers[layer_idx].get();
         if (pending_delta != nullptr) {
             hal::rmsnorm_residual_mixed(ctx.normed_buf.raw_data_gpu(), ctx.hidden_states_gpu.raw_data_gpu(),
@@ -1037,6 +1067,19 @@ void issue_decode_graph(GraphDecodeCtx &ctx, const model::LLaMAModel &model, KVC
         pending_delta = ctx.mlp_down.raw_data_gpu();
     }
 
+    // Partial-offload prefix: fold the last down-proj delta into the residual
+    // stream and copy the FP32 hidden state back to the pinned host buffer —
+    // the CPU suffix runs the remaining layers + final norm + lm_head.
+    if (n_gpu > 0 && n_gpu < layers.size()) {
+        if (pending_delta != nullptr) {
+            hal::add_inplace_mixed(ctx.hidden_states_gpu.raw_data_gpu(), pending_delta, hidden, stream_dtype, dtype, s);
+            ctx.hidden_states_gpu.mark_dirty(Tensor::DataLocation::GPU);
+        }
+        cudaMemcpyAsync(ctx.hidden_host, ctx.hidden_states_gpu.raw_data_gpu(), hidden * sizeof(float),
+                        cudaMemcpyDeviceToHost, s);
+        return;
+    }
+
     // Final norm + quantized lm_head straight into ctx.logits_dev (FP32).
     if (pending_delta != nullptr) {
         hal::rmsnorm_residual_mixed(ctx.normed_buf.raw_data_gpu(), ctx.hidden_states_gpu.raw_data_gpu(), pending_delta,
@@ -1080,7 +1123,7 @@ Tensor llama_forward_single_token_cuda_graph(const model::LLaMAModel &model, int
         return Tensor();
     }
     {
-        if (env_nonempty("SERIUS_NO_GRAPH")) return Tensor();
+        if (graphs_disabled()) return Tensor();
     }
     {
         const GraphDisabledKey &dk = graph_disabled();
@@ -1216,7 +1259,7 @@ Tensor llama_forward_single_token_cuda_graph(const model::LLaMAModel &model, int
         cudaError_t cap_err = cudaSuccess;
         try {
             CHECK_CUDA(cudaStreamBeginCapture(ctx.cap_stream, cudaStreamCaptureModeGlobal));
-            issue_decode_graph(ctx, model, cache, ctx.cap_stream);
+            issue_decode_graph(ctx, model, cache, ctx.cap_stream, ctx.n_gpu);
             cap_err = cudaStreamEndCapture(ctx.cap_stream, &ctx.graph);
         }
         catch (...) {
@@ -1273,6 +1316,186 @@ Tensor llama_forward_single_token_cuda_graph(const model::LLaMAModel &model, int
     }
     return Tensor::host_gpu_view(ctx.logits_host.data(), ctx.logits_dev.raw_data_gpu(), {1, cfg.vocab_size},
                                  hal::DType::Float32);
+}
+
+// CUDA-graph variant of the partial-offload GPU prefix: captures the same
+// fused decode step as llama_forward_single_token_cuda_graph but restricted
+// to layers [0, n_gpu) and ending with a D2H copy of the FP32 residual
+// stream into a pinned host buffer (the CPU suffix consumes it). Returns
+// false when the graph path is unavailable — caller falls back to the eager
+// prefix (llama_forward_single_token_cuda_prefix).
+bool llama_forward_single_token_cuda_prefix_graph(const model::LLaMAModel &model, int token_id, size_t pos,
+                                                  KVCache *cache, size_t n_gpu, float *hidden_out,
+                                                  size_t hidden_out_size)
+{
+    const size_t n_layers = model.config().num_hidden_layers;
+    if (cache == nullptr || hidden_out == nullptr || hidden_out_size != model.config().hidden_size || n_gpu == 0 ||
+        n_gpu >= n_layers || pos + 1 > 4096) {
+        return false;
+    }
+    if (activation_hooks_enabled() || graphs_disabled()) {
+        return false;
+    }
+    {
+        const GraphDisabledKey &dk = graph_disabled();
+        if (dk.model == &model && dk.cache_inst == cache->instance_id) {
+            return false;
+        }
+    }
+    const auto &cfg = model.config();
+    const size_t hidden = cfg.hidden_size, inter = cfg.intermediate_size;
+    const size_t kv_dim = cfg.num_key_value_heads * (hidden / cfg.num_attention_heads);
+    const size_t qkv_total = hidden + 2 * kv_dim;
+    hal::DType dtype = model.embed_tokens()->data.dtype();
+
+    // Eligibility: FP16 activations, embeddings on GPU, and every prefix
+    // layer's fused projections packed on GPU — same bar as the full graph.
+    if (dtype != hal::DType::Float16) {
+        log_graph_ineligible_once(model, cache, "prefix: activations not FP16");
+        return false;
+    }
+    if (model.embed_tokens()->data.raw_data_gpu() == nullptr) {
+        log_graph_ineligible_once(model, cache, "prefix: embed_tokens not on GPU");
+        return false;
+    }
+    for (size_t i = 0; i < n_gpu; ++i) {
+        const auto *b = model.layers()[i].get();
+        if (!b->qkv_w.gpu_data || !b->gate_up_w.gpu_data || !b->o_w.gpu_data || !b->down_w.gpu_data ||
+            b->qkv_w.dev_stride == 0 || b->gate_up_w.dev_stride == 0 || b->o_w.dev_stride == 0 ||
+            b->down_w.dev_stride == 0) {
+            log_graph_ineligible_once(model, cache, "prefix: a projection is not fully packed on GPU");
+            return false;
+        }
+    }
+
+    // GPU KV for the prefix layers must already exist — the graph embeds the
+    // tensor pointers. CPU suffix layers are untouched (host KV, lazy).
+    if (cache->empty() || cache->layers.size() != n_layers) {
+        cache->layers.resize(n_layers);
+        for (size_t i = 0; i < n_gpu; ++i) {
+            auto &cl = cache->layers[i];
+            if (cl.k.raw_data_gpu() == nullptr) {
+                cl.k = Tensor({KV_INIT_CAP, kv_dim}, dtype);
+                cl.v = Tensor({KV_INIT_CAP, kv_dim}, dtype);
+                cl.k.alloc_gpu();
+                cl.v.alloc_gpu();
+            }
+            cl.current_len = 0;
+        }
+    }
+    for (size_t i = 0; i < n_gpu; ++i) {
+        auto &cl = cache->layers[i];
+        if (cl.k.raw_data_gpu() == nullptr || cl.v.raw_data_gpu() == nullptr) {
+            log_graph_ineligible_once(model, cache, "prefix: GPU KV missing for a prefix layer");
+            return false;
+        }
+    }
+    bool kv_grew = false;
+    for (size_t i = 0; i < n_gpu; ++i) {
+        kv_grew |= ensure_kv_capacity_gpu(cache->layers[i], pos + 1, kv_dim, dtype);
+    }
+    if (kv_grew) {
+        graph_ctx_destroy(graph_ctx());
+    }
+
+    GraphDecodeCtx &ctx = graph_ctx();
+    const bool stale = !ctx.ready || ctx.model != &model || ctx.cache != cache ||
+                       ctx.cache_inst != cache->instance_id || ctx.hidden != hidden || ctx.inter != inter ||
+                       ctx.kv_dim != kv_dim || ctx.n_layers != n_layers || ctx.vocab != cfg.vocab_size ||
+                       ctx.dtype != dtype || ctx.n_gpu != n_gpu || ctx.hidden_host == nullptr;
+    if (stale) {
+        graph_ctx_destroy(ctx);
+        ctx.model = &model;
+        ctx.cache = cache;
+        ctx.cache_inst = cache->instance_id;
+        ctx.hidden = hidden;
+        ctx.inter = inter;
+        ctx.kv_dim = kv_dim;
+        ctx.qkv_total = qkv_total;
+        ctx.n_layers = n_layers;
+        ctx.vocab = cfg.vocab_size;
+        ctx.dtype = dtype;
+        ctx.n_gpu = n_gpu;
+
+        ctx.hidden_states_gpu = Tensor({1, hidden}, hal::DType::Float32);
+        ctx.hidden_states_gpu.alloc_gpu();
+        ctx.normed_buf = Tensor({1, hidden}, dtype);
+        ctx.normed_buf.alloc_gpu();
+        ctx.query_buf = Tensor({1, hidden}, dtype);
+        ctx.query_buf.alloc_gpu();
+        ctx.key_buf = Tensor({1, kv_dim}, dtype);
+        ctx.key_buf.alloc_gpu();
+        ctx.value_buf = Tensor({1, kv_dim}, dtype);
+        ctx.value_buf.alloc_gpu();
+        ctx.attention_out = Tensor({1, hidden}, dtype);
+        ctx.attention_out.alloc_gpu();
+        ctx.mlp_down = Tensor({1, hidden}, dtype);
+        ctx.mlp_down.alloc_gpu();
+        ctx.qf32_normed = Tensor({hidden}, hal::DType::Float32);
+        ctx.qf32_normed.alloc_gpu();
+        ctx.qf32_attn = Tensor({hidden}, hal::DType::Float32);
+        ctx.qf32_attn.alloc_gpu();
+        ctx.qf32_gu = Tensor({inter}, hal::DType::Float32);
+        ctx.qf32_gu.alloc_gpu();
+        ctx.qf32_sx = Tensor({(std::max(hidden, inter) + 15) / 16 + 16}, hal::DType::Float32);
+        ctx.qf32_sx.alloc_gpu();
+        ctx.qkv_buf = Tensor({1, qkv_total}, dtype);
+        ctx.qkv_buf.alloc_gpu();
+        ctx.gu_buf = Tensor({1, 2 * inter}, dtype);
+        ctx.gu_buf.alloc_gpu();
+        // No logits_dev/logits_host: the prefix stops at the residual stream.
+        const size_t qacc_cap = std::max({qkv_total, 2 * inter, hidden, inter});
+        ctx.qacc = Tensor({qacc_cap}, hal::DType::Float32);
+        ctx.qacc.alloc_gpu();
+
+        CHECK_CUDA(cudaMalloc(&ctx.io_gpu, 2 * sizeof(int)));
+        ctx.tid_gpu = ctx.io_gpu;
+        ctx.pos_gpu = ctx.io_gpu + 1;
+        CHECK_CUDA(cudaHostAlloc(&ctx.hidden_host, hidden * sizeof(float), cudaHostAllocDefault));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&ctx.cap_stream, cudaStreamNonBlocking));
+        ctx.ready = true;
+    }
+
+    const int io_host[2] = {token_id, static_cast<int>(pos)};
+    CHECK_CUDA(cudaMemcpyAsync(ctx.io_gpu, io_host, sizeof(io_host), cudaMemcpyHostToDevice, 0));
+
+    if (!ctx.captured) {
+        CHECK_CUDA(cudaDeviceSynchronize());
+        cudaError_t cap_err = cudaSuccess;
+        try {
+            CHECK_CUDA(cudaStreamBeginCapture(ctx.cap_stream, cudaStreamCaptureModeGlobal));
+            issue_decode_graph(ctx, model, cache, ctx.cap_stream, n_gpu);
+            cap_err = cudaStreamEndCapture(ctx.cap_stream, &ctx.graph);
+        }
+        catch (...) {
+            cudaStreamEndCapture(ctx.cap_stream, &ctx.graph);
+            cudaGetLastError();
+            graph_ctx_destroy(ctx);
+            graph_disabled() = {&model, cache->instance_id};
+            log_graph_ineligible_once(model, cache, "prefix graph capture threw");
+            return false;
+        }
+        if (cap_err != cudaSuccess || ctx.graph == nullptr ||
+            cudaGraphInstantiateWithFlags(&ctx.exec, ctx.graph, 0ULL) != cudaSuccess) {
+            cudaGetLastError();
+            graph_ctx_destroy(ctx);
+            graph_disabled() = {&model, cache->instance_id};
+            log_graph_ineligible_once(model, cache, "prefix graph capture/instantiate failed");
+            return false;
+        }
+        ctx.captured = true;
+        std::fprintf(stderr, "[cuda-graph] prefix captured: %zu/%zu layers\n", n_gpu, n_layers);
+    }
+
+    CHECK_CUDA(cudaGraphLaunch(ctx.exec, 0));
+    for (size_t i = 0; i < n_gpu; ++i) {
+        cache->layers[i].current_len = pos + 1;
+    }
+    // The in-graph D2H memcpy lands in the pinned buffer; stream sync is the
+    // completion wait before the CPU suffix reads it.
+    CHECK_CUDA(cudaStreamSynchronize(0));
+    std::memcpy(hidden_out, ctx.hidden_host, hidden * sizeof(float));
+    return true;
 }
 
 // Persistent decode scratch: the single-token path runs once per generated

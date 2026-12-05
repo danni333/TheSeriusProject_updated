@@ -1,8 +1,18 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
+#include "rag/bm25.h"
+#include "rag/chunker.h"
 #include "rag/embeddings.h"
 #include "rag/vector_client.h"
 #include "rag/retriever.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 
 using namespace serius;
 using namespace serius::rag;
@@ -61,8 +71,9 @@ TEST(Embeddings, SimilarTexts)
     float sim_12 = cosine_similarity(emb1, emb2);
     float sim_13 = cosine_similarity(emb1, emb3);
 
-    // Same text should have high similarity
-    EXPECT_GT(sim_12, 0.9f);
+    // Same text produces the IDENTICAL embedding (deterministic hash) →
+    // cosine similarity must be 1.0 within fp error, not merely ">0.9".
+    EXPECT_NEAR(sim_12, 1.0f, 1e-5f);
 
     // Different text should have lower similarity
     EXPECT_LT(sim_13, sim_12);
@@ -86,8 +97,16 @@ TEST(VectorDBClient, UpsertAndSearch)
     std::vector<float> query(128, 1.0f);
     auto results = client.search(query, 2, 0.5f);
 
-    EXPECT_GT(results.size(), 0);
-    EXPECT_EQ(results[0].id, "doc1");
+    // emb1 (all 1.0) and emb2 (all 2.0) are the SAME direction: both cosine
+    // similarities are exactly 1.0, so both must be returned with score ~1.
+    ASSERT_EQ(results.size(), 2u);
+    std::vector<std::string> ids;
+    for (const auto &r : results) {
+        EXPECT_NEAR(r.score, 1.0f, 1e-5f) << "id=" << r.id;
+        ids.push_back(r.id);
+    }
+    std::sort(ids.begin(), ids.end());
+    EXPECT_EQ(ids, (std::vector<std::string>{"doc1", "doc2"}));
 }
 
 TEST(VectorDBClient, GetDocument)
@@ -231,4 +250,295 @@ TEST(RAGRetriever, MismatchedEmbedderFallsBackToHash)
     // Retrieval must not crash and must produce a prompt.
     std::string prompt = retriever.retrieve("test query");
     EXPECT_TRUE(prompt.find("[DOMANDA]") != std::string::npos);
+}
+
+// ---------- TextChunker ----------
+
+TEST(TextChunker, EmptyAndShortText)
+{
+    TextChunker chunker;
+    EXPECT_TRUE(chunker.split("").empty());
+    EXPECT_TRUE(chunker.split("   \n  ").empty());
+
+    auto chunks = chunker.split("short text");
+    ASSERT_EQ(chunks.size(), 1u);
+    EXPECT_EQ(chunks[0].text, "short text");
+}
+
+TEST(TextChunker, SplitsLongText)
+{
+    TextChunker::Config cfg;
+    cfg.chunk_size = 100;
+    cfg.overlap = 10;
+    TextChunker chunker(cfg);
+
+    // 10 paragraphs of ~60 chars each -> must produce multiple chunks.
+    std::string text;
+    for (int i = 0; i < 10; ++i) {
+        text += "Paragraph number " + std::to_string(i) +
+                " with some reasonably long content to fill space.\n\n";
+    }
+
+    auto chunks = chunker.split(text);
+    EXPECT_GT(chunks.size(), 1u);
+    for (const auto& c : chunks) {
+        EXPECT_LE(c.text.size(), cfg.chunk_size + cfg.overlap + 60)
+            << "chunk unexpectedly large: " << c.text.size();
+        EXPECT_FALSE(c.text.empty());
+    }
+}
+
+TEST(TextChunker, RespectsParagraphBoundaries)
+{
+    TextChunker::Config cfg;
+    cfg.chunk_size = 200;
+    cfg.overlap = 0;
+    TextChunker chunker(cfg);
+
+    // Two paragraphs that each fit: prefer keeping them whole.
+    std::string p1 = "First paragraph. It has a couple of sentences inside it.";
+    std::string p2 = "Second paragraph. Also short and sweet.";
+    auto chunks = chunker.split(p1 + "\n\n" + p2);
+    ASSERT_EQ(chunks.size(), 1u);
+    EXPECT_NE(chunks[0].text.find("First paragraph"), std::string::npos);
+    EXPECT_NE(chunks[0].text.find("Second paragraph"), std::string::npos);
+}
+
+TEST(TextChunker, EstimateTokens)
+{
+    EXPECT_EQ(TextChunker::estimate_tokens(""), 0u);
+    EXPECT_EQ(TextChunker::estimate_tokens("abcd"), 1u);
+    EXPECT_EQ(TextChunker::estimate_tokens(std::string(400, 'x')), 100u);
+}
+
+// ---------- Bm25Index ----------
+
+TEST(Bm25Index, RanksRelevantDocument)
+{
+    Bm25Index idx;
+    idx.add("a", "the quick brown fox jumps over the lazy dog");
+    idx.add("b", "quantum chromodynamics lattice gauge theory");
+    idx.add("c", "foxes and dogs are popular pets");
+
+    auto res = idx.search("fox dog");
+    ASSERT_FALSE(res.empty());
+    EXPECT_EQ(res[0].first, "a");
+}
+
+TEST(Bm25Index, RemoveAndPrefix)
+{
+    Bm25Index idx;
+    idx.add("doc1#0", "alpha beta gamma");
+    idx.add("doc1#1", "delta epsilon");
+    idx.add("doc2#0", "alpha alpha alpha");
+    EXPECT_EQ(idx.size(), 3u);
+
+    EXPECT_EQ(idx.remove_prefix("doc1#"), 2u);
+    EXPECT_EQ(idx.size(), 1u);
+    EXPECT_TRUE(idx.search("alpha").size() == 1u);
+
+    idx.clear();
+    EXPECT_EQ(idx.size(), 0u);
+}
+
+// ---------- VectorDBClient persistence ----------
+
+TEST(VectorDBClient, SaveLoadRoundTrip)
+{
+    const std::string path = "test_rag_index.bin";
+    std::remove(path.c_str());
+
+    {
+        VectorDBClient::Config cfg;
+        cfg.dimension = 16;
+        VectorDBClient client(cfg);
+        client.upsert("d1", std::vector<float>(16, 0.5f), "hello world",
+                      json{{"doc_id", "d1"}});
+        client.upsert("d2", std::vector<float>(16, 0.25f), "other text");
+        ASSERT_TRUE(client.save(path));
+    }
+
+    VectorDBClient::Config cfg2;
+    cfg2.dimension = 16;
+    VectorDBClient loaded(cfg2);
+    ASSERT_TRUE(loaded.load(path));
+    EXPECT_EQ(loaded.size(), 2u);
+    EXPECT_NE(loaded.get("d1").id.compare(""), 0);
+    EXPECT_EQ(loaded.get("d1").text, "hello world");
+    EXPECT_EQ(loaded.get("d1").metadata["doc_id"], "d1");
+    EXPECT_EQ(loaded.get("d2").text, "other text");
+
+    // Search still works after load.
+    auto results = loaded.search(std::vector<float>(16, 0.5f), 5, 0.0f);
+    EXPECT_FALSE(results.empty());
+
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+}
+
+TEST(VectorDBClient, LoadRejectsGarbage)
+{
+    const std::string path = "test_rag_garbage.bin";
+    {
+        std::ofstream os(path, std::ios::binary);
+        os << "NOTANINDEX";
+    }
+    VectorDBClient client;
+    EXPECT_FALSE(client.load(path));
+    std::remove(path.c_str());
+}
+
+// ---------- RAGRetriever: ingest/query/remove ----------
+
+TEST(RAGRetriever, IngestChunksLongDocument)
+{
+    RAGRetriever::Config cfg;
+    cfg.embedding_dim = 32;
+    cfg.chunk_size = 80;
+    cfg.chunk_overlap = 10;
+    cfg.use_hybrid = false;  // isolate chunking behaviour
+    RAGRetriever retriever(cfg);
+
+    std::string text;
+    for (int i = 0; i < 8; ++i) {
+        text += "Section " + std::to_string(i) +
+                ": the mitochondria is the powerhouse of the cell. ";
+    }
+
+    size_t n = retriever.ingest_document("bio", text);
+    EXPECT_GT(n, 1u);
+    EXPECT_EQ(retriever.get_vector_db().size(), n);
+
+    // Chunk ids follow the doc#n scheme and carry doc metadata.
+    auto ids = retriever.document_ids();
+    ASSERT_EQ(ids.size(), n);
+    EXPECT_EQ(ids[0].substr(0, 4), "bio#");
+    auto doc = retriever.get_vector_db().get("bio#0");
+    EXPECT_EQ(doc.metadata["doc_id"], "bio");
+    EXPECT_EQ(doc.metadata["chunk_count"], static_cast<int>(n));
+}
+
+TEST(RAGRetriever, ReingestReplacesChunks)
+{
+    RAGRetriever::Config cfg;
+    cfg.embedding_dim = 32;
+    cfg.chunk_size = 60;
+    cfg.use_hybrid = false;
+    RAGRetriever retriever(cfg);
+
+    retriever.ingest_document("d", std::string(500, 'x'));
+    size_t first = retriever.get_vector_db().size();
+    EXPECT_GT(first, 1u);
+
+    retriever.ingest_document("d", "short");
+    EXPECT_EQ(retriever.get_vector_db().size(), 1u);
+    EXPECT_FALSE(retriever.get_vector_db().get("d#0").id.empty());
+}
+
+TEST(RAGRetriever, RemoveDocumentDropsAllChunks)
+{
+    RAGRetriever::Config cfg;
+    cfg.embedding_dim = 32;
+    cfg.chunk_size = 60;
+    cfg.use_hybrid = false;
+    RAGRetriever retriever(cfg);
+
+    retriever.ingest_document("a", std::string(300, 'a'));
+    retriever.ingest_document("b", "tiny doc");
+    EXPECT_GT(retriever.get_vector_db().size(), 2u);
+
+    retriever.remove_document("a");
+    EXPECT_EQ(retriever.get_vector_db().size(), 1u);
+    EXPECT_FALSE(retriever.get_vector_db().get("b#0").id.empty());
+}
+
+TEST(RAGRetriever, QueryReturnsResults)
+{
+    RAGRetriever::Config cfg;
+    cfg.embedding_dim = 64;
+    cfg.top_k = 3;
+    cfg.similarity_threshold = 0.0f;
+    cfg.use_hybrid = true;
+    RAGRetriever retriever(cfg);
+
+    retriever.ingest_document("france", "Paris is the capital of France. France is in Europe.");
+    retriever.ingest_document("uk", "London is the capital of the United Kingdom.");
+
+    auto results = retriever.query("capital of France");
+    ASSERT_FALSE(results.empty());
+    EXPECT_LE(results.size(), 3u);
+    // Hybrid fusion: the France doc must rank first (vector + BM25 agree).
+    EXPECT_NE(results[0].metadata.value("doc_id", std::string("")), "uk");
+}
+
+TEST(RAGRetriever, SaveLoadIndexRoundTrip)
+{
+    const std::string path = "test_rag_retriever_index.bin";
+    std::remove(path.c_str());
+
+    {
+        RAGRetriever::Config cfg;
+        cfg.embedding_dim = 32;
+        cfg.use_hybrid = true;
+        RAGRetriever retriever(cfg);
+        retriever.ingest_document("doc", "the mitochondria powerhouse fact");
+        ASSERT_TRUE(retriever.save_index(path));
+    }
+
+    RAGRetriever::Config cfg2;
+    cfg2.embedding_dim = 32;
+    RAGRetriever loaded(cfg2);
+    ASSERT_TRUE(loaded.load_index(path));
+    EXPECT_EQ(loaded.get_vector_db().size(), 1u);
+
+    // BM25 was rebuilt: lexical query still hits.
+    auto results = loaded.query("mitochondria");
+    EXPECT_FALSE(results.empty());
+
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+}
+
+TEST(RAGRetriever, RetrievePromptHasCitationsAndSources)
+{
+    RAGRetriever::Config cfg;
+    cfg.embedding_dim = 64;
+    cfg.top_k = 2;
+    cfg.similarity_threshold = 0.0f;
+    RAGRetriever retriever(cfg);
+
+    retriever.ingest_document("d1", "alpha content here");
+    retriever.ingest_document("d2", "beta content there");
+
+    std::string prompt = retriever.retrieve("alpha");
+    EXPECT_NE(prompt.find("[1]"), std::string::npos);
+    EXPECT_NE(prompt.find("[FONTI]"), std::string::npos);
+    EXPECT_NE(prompt.find("(doc: d1"), std::string::npos);
+}
+
+TEST(RAGRetriever, SeparateDocAndQueryEmbedders)
+{
+    RAGRetriever::Config cfg;
+    cfg.embedding_dim = 8;
+    cfg.similarity_threshold = 0.0f;
+    cfg.use_hybrid = false;
+    RAGRetriever retriever(cfg);
+
+    int doc_calls = 0, query_calls = 0;
+    retriever.set_embedders(
+        [&doc_calls](const std::string&) {
+            ++doc_calls;
+            return std::vector<float>(8, 1.0f);
+        },
+        [&query_calls](const std::string&) {
+            ++query_calls;
+            return std::vector<float>(8, 1.0f);
+        });
+
+    retriever.add_document("d", "text");
+    EXPECT_EQ(doc_calls, 1);
+    EXPECT_EQ(query_calls, 0);
+
+    retriever.query("q");
+    EXPECT_EQ(query_calls, 1);
 }

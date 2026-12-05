@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -40,6 +41,16 @@ Tensor make_tensor(std::initializer_list<size_t> shape, std::mt19937 &rng, float
 }
 
 /// Write a minimal HF model dir: config.json + model.safetensors (+ optional tokenizer.json).
+// Cleanup that tolerates transient file locks (AV/OneDrive/indexer on
+// Windows) — a locked leftover must not abort the whole test body.
+void rm_rf(const std::filesystem::path &p)
+{
+    std::error_code ec;
+    std::filesystem::remove_all(p, ec);
+    ec.clear();
+    std::filesystem::remove(p, ec);
+}
+
 void write_hf_dir(const std::filesystem::path &dir, const TinyCfg &c,
                   const std::string &model_type, bool with_tokenizer, std::mt19937 &rng)
 {
@@ -104,8 +115,8 @@ TEST(GGUFWritTest, WritesValidGgufReadableByLoader)
     std::mt19937 rng(42);
     const auto dir = std::filesystem::temp_directory_path() / "serius_ggufw_test1";
     const auto out = dir.parent_path() / "serius_ggufw_test1.gguf";
-    std::filesystem::remove_all(dir);
-    std::filesystem::remove(out);
+    rm_rf(dir);
+    rm_rf(out);
 
     TinyCfg c;
     write_hf_dir(dir, c, "qwen2", false, rng);
@@ -144,8 +155,8 @@ TEST(GGUFWritTest, RoundtripIntoLlamaModel)
     std::mt19937 rng(7);
     const auto dir = std::filesystem::temp_directory_path() / "serius_ggufw_test2";
     const auto out = dir.parent_path() / "serius_ggufw_test2.gguf";
-    std::filesystem::remove_all(dir);
-    std::filesystem::remove(out);
+    rm_rf(dir);
+    rm_rf(out);
 
     TinyCfg c;
     write_hf_dir(dir, c, "qwen2", false, rng);
@@ -163,12 +174,16 @@ TEST(GGUFWritTest, RoundtripIntoLlamaModel)
     model::LLaMAModel model(cfg);
     ASSERT_TRUE(io::load_llama_weights_from_gguf_file(out.string(), &model));
 
-    // embed_tokens loaded: check a known element is non-zero and finite
+    // embed_tokens must match the HF source values (F16 roundtrip tolerance),
+    // not merely be non-zero.
+    io::SafetensorsReader hf_reader((dir / "model.safetensors").string());
+    Tensor hf_embed = hf_reader.get_tensor("model.embed_tokens.weight");
     const float *emb = model.embed_tokens()->data.data();
     ASSERT_NE(emb, nullptr);
-    float sum = 0.0f;
-    for (size_t i = 0; i < c.vocab * c.hidden; ++i) { sum += std::fabs(emb[i]); }
-    EXPECT_GT(sum, 0.0f);
+    ASSERT_EQ(model.embed_tokens()->data.size(), hf_embed.size());
+    for (size_t i = 0; i < hf_embed.size(); ++i) {
+        EXPECT_NEAR(emb[i], hf_embed.data()[i], 2e-3f) << "embed mismatch at " << i;
+    }
 }
 
 TEST(GGUFWritTest, EmbedsTokenizerMetadata)
@@ -176,8 +191,8 @@ TEST(GGUFWritTest, EmbedsTokenizerMetadata)
     std::mt19937 rng(3);
     const auto dir = std::filesystem::temp_directory_path() / "serius_ggufw_test3";
     const auto out = dir.parent_path() / "serius_ggufw_test3.gguf";
-    std::filesystem::remove_all(dir);
-    std::filesystem::remove(out);
+    rm_rf(dir);
+    rm_rf(out);
 
     TinyCfg c;
     write_hf_dir(dir, c, "qwen2", true, rng);
@@ -203,9 +218,9 @@ TEST(GGUFWritTest, TruncatedGgufFailsLoadOnCriticalTensor)
     const auto dir = std::filesystem::temp_directory_path() / "serius_ggufw_test5";
     const auto out = dir.parent_path() / "serius_ggufw_test5.gguf";
     const auto trunc = dir.parent_path() / "serius_ggufw_test5_trunc.gguf";
-    std::filesystem::remove_all(dir);
-    std::filesystem::remove(out);
-    std::filesystem::remove(trunc);
+    rm_rf(dir);
+    rm_rf(out);
+    rm_rf(trunc);
 
     TinyCfg c;
     write_hf_dir(dir, c, "qwen2", false, rng);
@@ -237,7 +252,108 @@ TEST(GGUFWritTest, TruncatedGgufFailsLoadOnCriticalTensor)
     model::LLaMAModel model(cfg);
     EXPECT_FALSE(io::load_llama_weights_from_gguf_file(trunc.string(), &model));
 
-    std::filesystem::remove(trunc);
+    rm_rf(trunc);
+}
+
+namespace {
+
+/// Compare every element of a GGUF-loaded tensor against the HF safetensors
+/// source. GGUF stores dims reversed but the flat element order is identical
+/// to the HF row-major layout (verified for non-permuted tensors; qwen2 arch
+/// applies no RoPE permutation).
+void expect_tensor_values_match(const core::Tensor &gguf_t, const core::Tensor &hf_t, const char *what)
+{
+    ASSERT_EQ(gguf_t.size(), hf_t.size()) << what;
+    const float *g = gguf_t.data();
+    const float *h = hf_t.data();
+    for (size_t i = 0; i < hf_t.size(); ++i) {
+        EXPECT_FLOAT_EQ(g[i], h[i]) << what << " mismatch at flat index " << i;
+    }
+}
+
+}  // namespace
+
+TEST(GGUFWritTest, WeightValuesRoundtripF32)
+{
+    // use_f32 stores tensors losslessly: every value must come back
+    // bit-exact, not merely "non-zero".
+    std::mt19937 rng(13);
+    const auto dir = std::filesystem::temp_directory_path() / "serius_ggufw_f32";
+    const auto out = dir.parent_path() / "serius_ggufw_f32.gguf";
+    rm_rf(dir);
+    rm_rf(out);
+
+    TinyCfg c;
+    write_hf_dir(dir, c, "qwen2", false, rng);
+
+    io::GGUFWritOptions opt;
+    opt.use_f32 = true;
+    ASSERT_TRUE(io::write_hf_dir_to_gguf(dir.string(), out.string(), opt));
+
+    auto tensors = io::load_all_tensors(out.string(), nullptr);
+    io::SafetensorsReader reader((dir / "model.safetensors").string());
+
+    auto check = [&](const std::string &gguf_name, const std::string &hf_name) {
+        auto it = tensors.find(gguf_name);
+        ASSERT_NE(it, tensors.end()) << gguf_name;
+        Tensor hf = reader.get_tensor(hf_name);
+        expect_tensor_values_match(it->second, hf, gguf_name.c_str());
+    };
+
+    check("token_embd.weight", "model.embed_tokens.weight");
+    check("output_norm.weight", "model.norm.weight");
+    check("blk.0.attn_norm.weight", "model.layers.0.input_layernorm.weight");
+    check("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight");
+    check("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight");
+    check("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight");
+    check("blk.0.attn_output.weight", "model.layers.0.self_attn.o_proj.weight");
+    check("blk.0.ffn_norm.weight", "model.layers.0.post_attention_layernorm.weight");
+    check("blk.0.ffn_gate.weight", "model.layers.0.mlp.gate_proj.weight");
+    check("blk.0.ffn_up.weight", "model.layers.0.mlp.up_proj.weight");
+    check("blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight");
+    check("blk.1.ffn_down.weight", "model.layers.1.mlp.down_proj.weight");
+
+    rm_rf(dir);
+    rm_rf(out);
+}
+
+TEST(GGUFWritTest, WeightValuesRoundtripF16Bounded)
+{
+    // Default path stores FP16: values must match within FP16 precision
+    // (truncation gives ~1e-3 relative error), and must not be silently
+    // dropped or zeroed.
+    std::mt19937 rng(17);
+    const auto dir = std::filesystem::temp_directory_path() / "serius_ggufw_f16";
+    const auto out = dir.parent_path() / "serius_ggufw_f16.gguf";
+    rm_rf(dir);
+    rm_rf(out);
+
+    TinyCfg c;
+    write_hf_dir(dir, c, "qwen2", false, rng);
+    ASSERT_TRUE(io::write_hf_dir_to_gguf(dir.string(), out.string()));  // default: F16
+
+    auto tensors = io::load_all_tensors(out.string(), nullptr);
+    io::SafetensorsReader reader((dir / "model.safetensors").string());
+
+    const std::pair<const char *, const char *> pairs[] = {
+        {"token_embd.weight", "model.embed_tokens.weight"},
+        {"blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight"},
+        {"blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight"},
+    };
+    for (const auto &[gname, hname] : pairs) {
+        auto it = tensors.find(gname);
+        ASSERT_NE(it, tensors.end()) << gname;
+        Tensor hf = reader.get_tensor(hname);
+        ASSERT_EQ(it->second.size(), hf.size()) << gname;
+        for (size_t i = 0; i < hf.size(); ++i) {
+            const float want = hf.data()[i];
+            const float got = it->second.data()[i];
+            EXPECT_NEAR(got, want, 2e-3f) << gname << " index " << i;
+        }
+    }
+
+    rm_rf(dir);
+    rm_rf(out);
 }
 
 TEST(GGUFWritTest, LlamaArchPermutesQkRows)
@@ -245,8 +361,8 @@ TEST(GGUFWritTest, LlamaArchPermutesQkRows)
     std::mt19937 rng(11);
     const auto dir = std::filesystem::temp_directory_path() / "serius_ggufw_test4";
     const auto out = dir.parent_path() / "serius_ggufw_test4.gguf";
-    std::filesystem::remove_all(dir);
-    std::filesystem::remove(out);
+    rm_rf(dir);
+    rm_rf(out);
 
     TinyCfg c;  // hidden=64, heads=4 -> head_dim=16
     write_hf_dir(dir, c, "llama", false, rng);
@@ -285,8 +401,17 @@ TEST(GGUFWritTest, LlamaArchPermutesQkRows)
     model::LLaMAModel model(cfg);
     ASSERT_TRUE(io::load_llama_weights_from_gguf_file(out.string(), &model));
 
-    // q_proj internal layout is transposed; verify via a matmul-free check:
-    // just ensure weights loaded (non-zero) — permutation correctness is
-    // covered by the unpermute unit path in gguf_export tests.
-    EXPECT_NE(model.layers()[0]->q_proj, nullptr);
+    // The GGUF->model path must unpermute the RoPE row order AND restore the
+    // values: model q_proj is stored [in, out] (used as x @ W), i.e. the
+    // transpose of the HF [out, in] tensor. Compare element-wise (F16 tol).
+    const float *mq = model.layers()[0]->q_proj->data.data();
+    ASSERT_NE(mq, nullptr);
+    const size_t hsz = c.hidden;
+    ASSERT_EQ(model.layers()[0]->q_proj->data.size(), hsz * hsz);
+    for (size_t i = 0; i < hsz; ++i) {
+        for (size_t j = 0; j < hsz; ++j) {
+            EXPECT_NEAR(mq[i * hsz + j], hf.data()[j * hsz + i], 2e-3f)
+                << "unpermuted q_proj mismatch at (" << i << "," << j << ")";
+        }
+    }
 }

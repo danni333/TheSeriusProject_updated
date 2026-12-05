@@ -339,7 +339,9 @@ TEST_F(E2EServer, ErrorHandling)
 
     auto missing = client_->Post("/v1/chat/completions", "{}", "application/json");
     ASSERT_TRUE(missing);
-    EXPECT_TRUE(missing->status == 400 || missing->status == 200);  // schema tolerated or rejected
+    // Empty body lacks the required "messages" field: must be a client error,
+    // never a 500 or a silent success.
+    EXPECT_EQ(missing->status, 400);
 
     auto nf = client_->Get("/v1/nonexistent");
     ASSERT_TRUE(nf);

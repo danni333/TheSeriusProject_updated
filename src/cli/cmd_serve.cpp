@@ -1,12 +1,15 @@
 #include "cli/cmd_serve.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
 
 #include "../common/defaults.h"
 #include "../hub/downloader.h"
+#include "../hub/search_engine.h"
 #include "../server/server.h"
 #include "cli/args_parser.h"
 #include "cli/download_progress.h"
@@ -88,12 +91,27 @@ int cmd_serve(int argc, char **argv)
     parser.add_flag({"top-k", "", "Default top-k sampling (0 = disabled)", true, "40"});
     parser.add_flag({"top-p", "", "Default top-p (nucleus) sampling", true, "0.9"});
     parser.add_flag({"gpu", "", "GPU backend (auto/cpu/cuda)", true, "auto"});
-    parser.add_flag({"gpu-layers", "", "Partial GPU offload: layers on GPU, rest CPU (-1 = auto)", true, "-1"});
+    parser.add_flag({"gpu-layers",
+                     "",
+                     "Partial GPU offload: layers on GPU, rest CPU (auto/-1 = fit-based, 0 = off, N = force)",
+                     true,
+                     "-1"});
     parser.add_flag({"ui", "", "Web UI directory (default 'ui')", true, ""});
     parser.add_flag({"health-port", "", "Dedicated port for /health and /metrics (0 = disabled)", true, "0"});
     parser.add_flag({"guardrails", "", "Enable phrase-based input/output guardrails", false, ""});
     parser.add_flag({"guardrail-phrases", "", "Comma-separated phrases that trigger guardrails", true, ""});
     parser.add_flag({"ws-port", "", "WebSocket port for streaming chat (0 = disabled)", true, "0"});
+    parser.add_flag({"max-batch", "", "Continuous batching: max concurrent generations per model (1 = off)", true, "1"});
+    parser.add_flag({"max-waiting", "", "Continuous batching: max queued waiting requests per model", true, "64"});
+    parser.add_flag({"slot-timeout", "", "Per-request generation timeout in ms for batched mode (0 = off)", true, "0"});
+    parser.add_flag({"rag", "", "Enable RAG endpoints + 'rag' field in chat completions", false, ""});
+    parser.add_flag({"rag-index", "", "RAG index file path", true, "serius_rag.index"});
+    parser.add_flag({"rag-embed-model", "", "Embedding model (GGUF/safetensors) for RAG retrieval", true, ""});
+    parser.add_flag({"rag-top-k", "", "Default RAG top-k", true, "5"});
+    parser.add_flag({"rag-threshold", "", "RAG min vector similarity", true, "0.5"});
+    parser.add_flag({"rag-chunk-size", "", "RAG chunk size in chars", true, "1200"});
+    parser.add_flag({"rag-chunk-overlap", "", "RAG chunk overlap in chars", true, "150"});
+    parser.add_flag({"rag-no-hybrid", "", "Disable BM25+vector hybrid RAG search", false, ""});
 
     if (!parser.parse(argc, argv)) {
         std::cerr << "Error: " << parser.error() << "\n";
@@ -168,6 +186,9 @@ int cmd_serve(int argc, char **argv)
     config.ui_dir = resolve_ui_dir(parser.get("ui"));
     config.health_port = static_cast<uint16_t>(parser.get_int("health-port", 0));
     config.ws_port = static_cast<uint16_t>(parser.get_int("ws-port", 0));
+    config.max_batch = static_cast<size_t>(parser.get_int("max-batch", 1));
+    config.max_waiting = static_cast<size_t>(std::max(1, parser.get_int("max-waiting", 64)));
+    config.slot_timeout_ms = static_cast<uint64_t>(std::max(0, parser.get_int("slot-timeout", 0)));
     config.enable_guardrails = parser.has("guardrails");
     {
         const std::string phrases = parser.get("guardrail-phrases");
@@ -195,10 +216,55 @@ int cmd_serve(int argc, char **argv)
         config.gpu_mode = server::ServerConfig::GpuMode::kCuda;
         std::cout << "[Serius] GPU inference forced (--gpu cuda)\n";
     }
-    config.gpu_layers = parser.get_int("gpu-layers", -1);
+    // --gpu-layers: "auto"/"-1" = fit-based prefix when the full model
+    // doesn't fit, "0" = never partial, N > 0 = force N layers.
+    {
+        const std::string gl = parser.get("gpu-layers");
+        config.gpu_layers = (gl.empty() || gl == "auto") ? -1 : std::atoi(gl.c_str());
+    }
     if (config.gpu_layers > 0) {
         std::cout << "[Serius] Partial GPU offload: " << config.gpu_layers << " layers on GPU (--gpu-layers)\n";
     }
+
+#ifdef SERIUS_EXPERIMENTAL_RAG
+    // RAG: enabled explicitly via --rag, or implicitly when rag options are
+    // given. The embedding model (optional) is probed once to learn its dim.
+    // rag_embed_mgr must outlive server.run() below — declared at function
+    // scope for that reason.
+    std::unique_ptr<hub::EmbeddingManager> rag_embed_mgr;
+    const std::string rag_embed_model = parser.get("rag-embed-model");
+    if (parser.has("rag") || parser.has("rag-index") || !rag_embed_model.empty()) {
+        config.rag_enabled = true;
+        config.rag_index_path = parser.get("rag-index", "serius_rag.index");
+        config.rag_top_k = parser.get_int("rag-top-k", 5);
+        config.rag_threshold = parser.get_float("rag-threshold", 0.5f);
+        config.rag_chunk_size = static_cast<size_t>(parser.get_int("rag-chunk-size", 1200));
+        config.rag_chunk_overlap = static_cast<size_t>(parser.get_int("rag-chunk-overlap", 150));
+        config.rag_hybrid = !parser.has("rag-no-hybrid");
+
+        if (!rag_embed_model.empty()) {
+            rag_embed_mgr = std::make_unique<hub::EmbeddingManager>();
+            rag_embed_mgr->load_model(rag_embed_model);
+            if (rag_embed_mgr->is_model_loaded()) {
+                auto probe = rag_embed_mgr->compute_document_embedding("probe");
+                if (!probe.empty()) {
+                    config.rag_embedding_dim = probe.size();
+                }
+                config.rag_doc_embed_fn = rag_embed_mgr->document_embed_fn();
+                config.rag_query_embed_fn = rag_embed_mgr->query_embed_fn();
+                std::cout << "[Serius] RAG embedder: " << rag_embed_model
+                          << " (dim=" << config.rag_embedding_dim << ")\n";
+            } else {
+                std::cerr << "[Serius] Warning: RAG embed model not loaded; hash fallback\n";
+            }
+        }
+        std::cout << "[Serius] RAG enabled (index: " << config.rag_index_path << ")\n";
+    }
+#else
+    if (parser.has("rag") || parser.has("rag-index") || parser.has("rag-embed-model")) {
+        std::cerr << "[Serius] Warning: RAG requires building with -DSERIUS_EXPERIMENTAL_RAG=ON\n";
+    }
+#endif
 
     std::cout << "[Serius] Starting server on " << config.host << ":" << config.port;
     if (!config.model_path.empty()) {

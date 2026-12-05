@@ -40,8 +40,21 @@ TEST(MultimodalFull, PatchEmbedDeterministic)
     for (size_t i = 0; i < o1->data.size(); ++i) {
         EXPECT_FLOAT_EQ(o1->data[i], o2->data[i]);
     }
+
+    // Sensitivity: un input diverso deve produrre un output diverso —
+    // altrimenti la patch embedding ignorerebbe i pixel (es. soli bias).
+    Tensor img2 = img.copy();
+    img2.data()[0] += 0.5f;
+    Node *o3 = pe1.forward(img2);
+    ASSERT_NE(o3, nullptr);
+    bool differs = false;
+    for (size_t i = 0; i < o1->data.size(); ++i) {
+        if (std::abs(o1->data[i] - o3->data[i]) > 1e-6f) { differs = true; break; }
+    }
+    EXPECT_TRUE(differs) << "PatchEmbed output insensitive to input change";
     delete o1;
     delete o2;
+    delete o3;
 }
 
 TEST(MultimodalFull, VisionEncoderDeterministic)
@@ -66,6 +79,17 @@ TEST(MultimodalFull, VisionEncoderDeterministic)
     for (size_t i = 0; i < t1.size(); ++i) {
         EXPECT_FLOAT_EQ(t1[i], t2[i]);
     }
+
+    // Sensitivity: output must depend on the image pixels.
+    Tensor img2 = img.copy();
+    img2.data()[10] += 1.0f;
+    Tensor t3 = enc1.encode(img2);
+    ASSERT_EQ(t1.size(), t3.size());
+    bool differs = false;
+    for (size_t i = 0; i < t1.size(); ++i) {
+        if (std::abs(t1[i] - t3[i]) > 1e-6f) { differs = true; break; }
+    }
+    EXPECT_TRUE(differs) << "VisionEncoder output insensitive to input";
 }
 
 TEST(MultimodalFull, AudioEncoderDeterministic)
@@ -107,7 +131,21 @@ TEST(MultimodalFull, CrossAttentionOutputRange)
     for (size_t i = 0; i < out->data.size(); ++i) {
         EXPECT_TRUE(std::isfinite(out->data[i]));
     }
+
+    // Sensitivity: changing the context must change the attended output —
+    // catches a cross-attention that ignores its context input.
+    Tensor ctx2_data = ctx.data.copy();
+    ctx2_data.data()[0] += 1.0f;
+    Node ctx2{std::move(ctx2_data), false};
+    Node *out2 = xattn.forward(&text, &ctx2);
+    ASSERT_NE(out2, nullptr);
+    bool differs = false;
+    for (size_t i = 0; i < out->data.size(); ++i) {
+        if (std::abs(out->data[i] - out2->data[i]) > 1e-6f) { differs = true; break; }
+    }
+    EXPECT_TRUE(differs) << "CrossAttention output insensitive to context";
     delete out;
+    delete out2;
 }
 
 TEST(MultimodalFull, InputBuilderEmpty)

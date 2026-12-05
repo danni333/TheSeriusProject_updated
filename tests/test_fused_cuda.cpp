@@ -25,6 +25,11 @@ class FusedCUDATest : public ::testing::Test
     {
 #ifndef SERIUS_USE_CUDA
         GTEST_SKIP() << "CUDA not enabled";
+#else
+        hal::IBackend *be = hal::get_backend(hal::DeviceType::CUDA);
+        if (be == nullptr || !be->is_available()) {
+            GTEST_SKIP() << "CUDA backend not available at runtime";
+        }
 #endif
     }
 };
@@ -97,9 +102,15 @@ TEST_F(FusedCUDATest, BiasGELUFP16)
     x_t.mark_dirty(Tensor::DataLocation::GPU);
 
     x_t.syncToHost();
+    // The kernel stores FP16 and its gelu approximation can differ from the
+    // CPU tanh-form reference by ~1 fp16 ulp (observed exactly 1 ulp =
+    // 0.0039 at |v|~5). Bound = 2 fp16 ulps relative (~2e-3 rel) plus a small
+    // absolute floor — anything larger is a real kernel bug.
+    Tensor ref_f16 = ref_t.cast(hal::DType::Float16);
     for (size_t i = 0; i < n; ++i) {
-        float actual = x_t.item(i);
-        EXPECT_NEAR(actual, ref_t.item(i), 1e-2f);
+        const float ref = ref_f16.item(i);
+        EXPECT_NEAR(x_t.item(i), ref, 2e-3f * std::max(1.0f, std::abs(ref)))
+            << "index " << i;
     }
 }
 
@@ -136,7 +147,9 @@ TEST_F(FusedCUDATest, BiasGELUBF16)
     x_t.syncToHost();
     for (size_t i = 0; i < n; ++i) {
         float actual = x_t.item(i);
-        EXPECT_NEAR(actual, ref_t.item(i), 0.5f);
+        // BF16 output: gelu outputs reach ~73 (<128) where bf16 ulp is 0.5,
+        // so max representational error is 0.25; 0.3 covers it with margin.
+        EXPECT_NEAR(actual, ref_t.item(i), 0.3f);
     }
 }
 
@@ -310,9 +323,12 @@ TEST_F(FusedCUDATest, MatMulFP16)
 
     autograd::Node *out = autograd::ops::matmul(&node_a, &node_b);
 
+    // FP16 output rounding: all inputs are exact small ints and the FP32
+    // accumulation of k ones-products is exact, so 32.0 is representable —
+    // observed error is ~1e-6. 1e-2 leaves headroom without hiding breakage.
     out->data.syncToHost();
     for (size_t i = 0; i < out->data.size(); ++i) {
-        EXPECT_NEAR(out->data.item(i), (float)k, 1e-1f);
+        EXPECT_NEAR(out->data.item(i), (float)k, 1e-2f);
     }
     std::cout << "CUDA MatMul FP16: SUCCESS" << std::endl;
 }
@@ -338,7 +354,7 @@ TEST_F(FusedCUDATest, MatMulBF16)
 
     out->data.syncToHost();
     for (size_t i = 0; i < out->data.size(); ++i) {
-        EXPECT_NEAR(out->data.item(i), (float)k, 1e-1f);
+        EXPECT_NEAR(out->data.item(i), (float)k, 1e-2f);
     }
     std::cout << "CUDA MatMul BF16: SUCCESS" << std::endl;
 }

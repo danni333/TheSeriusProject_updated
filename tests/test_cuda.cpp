@@ -1,4 +1,5 @@
-#include <cassert>
+#include <gtest/gtest.h>
+
 #include <cmath>
 #include <iostream>
 #include <vector>
@@ -21,10 +22,25 @@ using core::Tensor;
 namespace blas = core::blas;
 namespace hal = serius::hal;
 
-void test_cuda_matmul_integration()
-{
-    std::cout << "Testing CUDA matmul dispatch...\n";
+namespace {
 
+hal::IBackend *require_cuda()
+{
+#ifdef SERIUS_USE_CUDA
+    hal::IBackend *backend = hal::get_backend(hal::DeviceType::CUDA);
+    if (backend == nullptr || !backend->is_available()) {
+        return nullptr;
+    }
+    return backend;
+#else
+    return nullptr;
+#endif
+}
+
+}  // namespace
+
+TEST(CudaIntegrationTest, MatmulDispatchSmallAndLarge)
+{
     // Small tensors to test fallback to CPU
     Tensor A_small({2, 2});
     Tensor B_small({2, 2});
@@ -33,6 +49,10 @@ void test_cuda_matmul_integration()
 
     Tensor C_small({2, 2});
     blas::matmul(A_small, B_small, C_small);  // Should run on CPU
+    C_small.syncToHost();
+    for (size_t i = 0; i < C_small.size(); ++i) {
+        EXPECT_FLOAT_EQ(C_small[i], 4.0f) << "CPU fallback wrong at " << i;
+    }
 
     // Large tensor to force CUDA dispatch (if available)
     size_t dim = 512;
@@ -47,26 +67,24 @@ void test_cuda_matmul_integration()
     // Check results
     C_large.syncToHost();
     const float *c_data = C_large.data();
-    assert(std::abs(c_data[0] - (2.0f * dim)) < 1e-4 && "CUDA matmul result incorrect or sync failed");
-
-    std::cout << "CUDA matmul dispatch test ok.\n";
+    ASSERT_NE(c_data, nullptr);
+    for (size_t i = 0; i < C_large.size(); ++i) {
+        EXPECT_NEAR(c_data[i], 2.0f * static_cast<float>(dim), 1e-4f) << "index " << i;
+    }
 }
 
-void test_cuda_streams_parallel()
+TEST(CudaIntegrationTest, StreamsParallelSpeedup)
 {
 #ifdef SERIUS_USE_CUDA
-    std::cout << "\nTesting CUDA Stream Parallelism...\n";
-
-    hal::IBackend *backend = hal::get_backend(hal::DeviceType::CUDA);
-    if (!backend || !backend->is_available()) {
-        std::cout << "Skipping CUDA stream test: CUDA backend not available.\n";
-        return;
+    hal::IBackend *backend = require_cuda();
+    if (backend == nullptr) {
+        GTEST_SKIP() << "CUDA backend not available";
     }
 
     size_t dim = 2048;  // Large enough to see parallel benefits
     Tensor A1({dim, dim}); Tensor B1({dim, dim}); Tensor C1({dim, dim});
     Tensor A2({dim, dim}); Tensor B2({dim, dim}); Tensor C2({dim, dim});
-    
+
     A1.fill(1.0f); B1.fill(1.0f);
     A2.fill(1.0f); B2.fill(1.0f);
 
@@ -80,6 +98,9 @@ void test_cuda_streams_parallel()
 
     void *s1 = backend->create_stream();
     void *s2 = backend->create_stream();
+    ASSERT_NE(s1, nullptr);
+    ASSERT_NE(s2, nullptr);
+    ASSERT_NE(s1, s2);
 
     // 1. Sequential Timing
     auto start_seq = std::chrono::high_resolution_clock::now();
@@ -101,38 +122,36 @@ void test_cuda_streams_parallel()
 
     std::cout << "Sequential duration: " << seq_ms << " ms\n";
     std::cout << "Parallel duration:   " << par_ms << " ms\n";
-    
+
     double speedup = seq_ms / par_ms;
     std::cout << "Stream speedup:      " << speedup << "x\n";
 
-    // Verify results
+    // Verify results on EVERY element, not just [0]: a stream race or wrong
+    // buffer binding would show up away from the corner.
     C1.syncToHost();
     C2.syncToHost();
-    assert(std::abs(C1.data()[0] - (float)dim) < 1e-4);
-    assert(std::abs(C2.data()[0] - (float)dim) < 1e-4);
+    for (size_t i = 0; i < C1.size(); ++i) {
+        EXPECT_NEAR(C1[i], static_cast<float>(dim), 1e-3f) << "C1 index " << i;
+        EXPECT_NEAR(C2[i], static_cast<float>(dim), 1e-3f) << "C2 index " << i;
+    }
 
     backend->destroy_stream(s1);
     backend->destroy_stream(s2);
 
-    if (speedup >= 1.2) { 
-        std::cout << "Stream parallelism verification successful!\n";
-    } else {
-        std::cout << "Note: Low speedup detected (" << speedup << "x). This can happen on single-engine GPUs or if compute-bound.\n";
-    }
+    // Parallelism must not be *slower* than sequential by a wide margin;
+    // on single-engine GPUs it can be ~1x, so only flag real regressions.
+    EXPECT_GT(speedup, 0.5) << "parallel streams much slower than sequential (" << speedup << "x)";
 #else
-    std::cout << "Skipping CUDA stream test: SERIUS_USE_CUDA not defined.\n";
+    GTEST_SKIP() << "SERIUS_USE_CUDA not defined";
 #endif
 }
 
 #ifdef SERIUS_USE_CUDA
-void test_block_sparse_attention_cuda()
+TEST(CudaIntegrationTest, BlockSparseAttentionMatchesReference)
 {
-    std::cout << "\nTesting block-sparse attention CUDA kernel...\n";
-
-    hal::IBackend *backend = hal::get_backend(hal::DeviceType::CUDA);
-    if (!backend || !backend->is_available()) {
-        std::cout << "Skipping block-sparse attention test: CUDA backend not available.\n";
-        return;
+    hal::IBackend *backend = require_cuda();
+    if (backend == nullptr) {
+        GTEST_SKIP() << "CUDA backend not available";
     }
 
     namespace attn = serius::attention;
@@ -192,7 +211,7 @@ void test_block_sparse_attention_cuda()
             max_err = std::max(max_err, static_cast<double>(std::abs(out[i] - ref[i])));
         }
         std::cout << name << " max abs err: " << max_err << "\n";
-        assert(max_err < 1e-4 && "block_sparse_attention_cuda mismatch vs reference");
+        EXPECT_LT(max_err, 1e-4) << name << " mismatch vs reference";
     };
 
     // 1. Full causal mask.
@@ -213,22 +232,8 @@ void test_block_sparse_attention_cuda()
     past_only.set_item(0, 0, 1.0f);
     past_only.set_item(1, 0, 1.0f);
     check(past_only, "past-only");
-
-    std::cout << "Block-sparse attention CUDA test ok.\n";
 }
-#endif
+#endif  // SERIUS_USE_CUDA
 
 }  // namespace test
 }  // namespace serius
-
-int main()
-{
-    std::cout << "--- CUDA INTEGRATION TESTS ---\n";
-    serius::test::test_cuda_matmul_integration();
-    serius::test::test_cuda_streams_parallel();
-#ifdef SERIUS_USE_CUDA
-    serius::test::test_block_sparse_attention_cuda();
-#endif
-    std::cout << "All integration tests completed.\n";
-    return 0;
-}

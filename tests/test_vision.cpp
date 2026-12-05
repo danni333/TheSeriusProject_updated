@@ -40,6 +40,23 @@ TEST(Vision, PreprocessImageResizeAndNormalize)
     ASSERT_EQ(chw.shape()[0], 3u);
     ASSERT_EQ(chw.shape()[1], 32u);
     ASSERT_EQ(chw.shape()[2], 32u);
+
+    // Constant input must produce constant output per channel: 128 -> /255
+    // -> (x - CLIP_mean[c]) / CLIP_std[c]. Verify the actual normalized
+    // values, not just the shape — a broken resize/normalize would pass
+    // the old shape-only check.
+    const float v = 128.0f / 255.0f;
+    const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+    const float std_[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+    for (size_t c = 0; c < 3; ++c) {
+        const float expected = (v - mean[c]) / std_[c];
+        for (size_t y = 0; y < 32; ++y) {
+            for (size_t x = 0; x < 32; ++x) {
+                EXPECT_NEAR(chw.at(c, y, x), expected, 1e-5f)
+                    << "c=" << c << " y=" << y << " x=" << x;
+            }
+        }
+    }
 }
 
 TEST(Vision, PatchEmbedShape)
@@ -54,18 +71,43 @@ TEST(Vision, PatchEmbedShape)
     ASSERT_EQ(out->data.ndim(), 2u);
     EXPECT_EQ(out->data.shape()[0], 16u);
     EXPECT_EQ(out->data.shape()[1], 64u);
+
+    // PatchEmbed is a plain matmul with NO positional encoding: identical
+    // input patches must give bitwise-identical output rows. If someone
+    // adds pos-embed or breaks patch extraction ordering, this fails.
+    for (size_t p = 1; p < 16; ++p) {
+        for (size_t d = 0; d < 64; ++d) {
+            EXPECT_FLOAT_EQ(out->data.at(p, d), out->data.at(0, d))
+                << "patch row " << p << " differs at dim " << d;
+        }
+    }
     delete out;
 }
 
 TEST(Vision, PatchExtractCorrectCount)
 {
     Tensor img({3, 32, 32});
-    img.fill(1.0f);
+    // Distinct value per (c,y,x): img = c*1000 + y*10 + x/10 keeps values
+    // unique and ordered so patch contents can be verified element-wise.
+    for (size_t c = 0; c < 3; ++c)
+        for (size_t y = 0; y < 32; ++y)
+            for (size_t x = 0; x < 32; ++x)
+                img.at(c, y, x) = static_cast<float>(c * 10000 + y * 100 + x);
     Tensor patches = serius::vision::extract_patches(img, 8);
     // 32/8 = 4 per lato -> 16 patch, patch_dim = 8*8*3 = 192
     ASSERT_EQ(patches.ndim(), 2u);
     EXPECT_EQ(patches.shape()[0], 16u);
     EXPECT_EQ(patches.shape()[1], 192u);
+
+    // Verify the flattening order (c outer: 64 elems per channel, then row,
+    // then col) and patch grid position on sentinel elements.
+    EXPECT_FLOAT_EQ(patches.at(0, 0), img.at(0, 0, 0));          // patch(0,0) first elem
+    EXPECT_FLOAT_EQ(patches.at(0, 63), img.at(0, 7, 7));         // c=0 block last elem
+    EXPECT_FLOAT_EQ(patches.at(0, 64), img.at(1, 0, 0));         // c=1 block first elem
+    EXPECT_FLOAT_EQ(patches.at(0, 191), img.at(2, 7, 7));        // c=2 block last elem
+    EXPECT_FLOAT_EQ(patches.at(1, 0), img.at(0, 0, 8));          // patch(0,1): x offset 8
+    EXPECT_FLOAT_EQ(patches.at(15, 0), img.at(0, 24, 24));       // patch(3,3) first elem
+    EXPECT_FLOAT_EQ(patches.at(15, 191), img.at(2, 31, 31));     // patch(3,3) last elem
 }
 
 TEST(Vision, VisionEncoderOutputShape)
@@ -120,12 +162,24 @@ TEST(Audio, MelSpectrogramShape)
     cfg.hop_length = 160;
     cfg.n_mels = 80;
 
-    // 1 secondo di audio a 16kHz
+    // 1 secondo di audio a 16kHz: n_frames = 1 + (16000-400)/160 = 98
     std::vector<float> pcm(16000, 0.01f);
     Tensor mel = compute_mel(pcm, cfg);
     ASSERT_EQ(mel.ndim(), 2u);
     EXPECT_EQ(mel.shape()[0], 80u);
-    EXPECT_GT(mel.shape()[1], 0u);
+    EXPECT_EQ(mel.shape()[1], 98u);
+
+    // Constant PCM -> every STFT frame sees the same windowed signal, so all
+    // mel frames must be identical; every value must be finite.
+    for (size_t m = 0; m < mel.shape()[0]; ++m) {
+        for (size_t t = 0; t < mel.shape()[1]; ++t) {
+            const float v = mel.at(m, t);
+            EXPECT_TRUE(std::isfinite(v)) << "m=" << m << " t=" << t;
+            if (t > 0) {
+                EXPECT_FLOAT_EQ(v, mel.at(m, 0)) << "frame drift at m=" << m << " t=" << t;
+            }
+        }
+    }
 }
 
 TEST(Audio, MelFilterbankShape)
@@ -203,9 +257,14 @@ TEST(Multimodal, ConcatSequence)
     ASSERT_EQ(out.ndim(), 2u);
     EXPECT_EQ(out.shape()[0], 10u);
     EXPECT_EQ(out.shape()[1], 4u);
-    EXPECT_FLOAT_EQ(out.at(0, 0), 1.0f);
-    EXPECT_FLOAT_EQ(out.at(3, 0), 2.0f);
-    EXPECT_FLOAT_EQ(out.at(9, 0), 3.0f);
+    // Verify EVERY element, not just 3 sentinels: rows 0-2 -> 1.0,
+    // rows 3-4 -> 2.0, rows 5-9 -> 3.0.
+    for (size_t r = 0; r < 10; ++r) {
+        const float want = r < 3 ? 1.0f : (r < 5 ? 2.0f : 3.0f);
+        for (size_t d = 0; d < 4; ++d) {
+            EXPECT_FLOAT_EQ(out.at(r, d), want) << "row " << r << " col " << d;
+        }
+    }
 }
 
 TEST(Multimodal, InputBuilderBuild)
@@ -221,11 +280,14 @@ TEST(Multimodal, InputBuilderBuild)
     text_embeds.fill(0.5f);
 
     Tensor out = concat_sequence({img_start, visual, img_end, text_embeds});
-    EXPECT_EQ(out.shape()[0], 15u);
-    EXPECT_EQ(out.shape()[1], 64u);
-    EXPECT_FLOAT_EQ(out.at(0, 0), 0.9f);
-    EXPECT_FLOAT_EQ(out.at(1, 0), 0.7f);
-    EXPECT_FLOAT_EQ(out.at(10, 0), 0.9f);
-    EXPECT_FLOAT_EQ(out.at(11, 0), 0.5f);
-    EXPECT_FLOAT_EQ(out.at(14, 0), 0.5f);
+    ASSERT_EQ(out.shape()[0], 15u);
+    ASSERT_EQ(out.shape()[1], 64u);
+    // Full-content check: row 0 -> 0.9, rows 1-9 -> 0.7, row 10 -> 0.9,
+    // rows 11-14 -> 0.5.
+    for (size_t r = 0; r < 15; ++r) {
+        const float want = (r == 0 || r == 10) ? 0.9f : (r < 10 ? 0.7f : 0.5f);
+        for (size_t d = 0; d < 64; ++d) {
+            EXPECT_FLOAT_EQ(out.at(r, d), want) << "row " << r << " col " << d;
+        }
+    }
 }

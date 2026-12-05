@@ -45,7 +45,7 @@ public:
     /// @param threshold Minimum similarity score
     /// @return List of search results
     std::vector<SearchResult> search(const std::vector<float>& query_embedding,
-                                      int top_k = 5, float threshold = 0.7f);
+                                      int top_k = 5, float threshold = 0.7f) const;
 
     /// Upsert (insert or update) a document.
     /// @param id Document ID
@@ -73,6 +73,21 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return documents_.size();
     }
+
+    /// Ids of all stored documents (order unspecified).
+    std::vector<std::string> ids() const;
+
+    /// Persist the index to a binary file. Atomic-ish: writes to
+    /// `<path>.tmp` then renames over `path`.
+    /// @return true on success
+    bool save(const std::string& path) const;
+
+    /// Load an index previously written by save(). Replaces current content.
+    /// @return true on success; on failure the client is left cleared.
+    bool load(const std::string& path);
+
+    /// Embedding dimension configured for this client.
+    size_t dimension() const { return config_.dimension; }
 
 private:
     Config config_;

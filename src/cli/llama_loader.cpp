@@ -113,28 +113,33 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
         std::cout << "[Serius] Loaded vocab (" << tokenizer.vocab_size() << " tokens) from " << vocab_path << "\n";
     }
 
+    // First .gguf found for this model (file path or inside model_dir) —
+    // reused for tokenizer/config extraction and for the packed-only
+    // decision that must be known before model construction.
+    std::string gguf_candidate;
+
     // If no vocab was loaded from JSON, look for GGUF tokenizer in model_path or model_dir
     if (tokenizer.vocab_size() <= 260) {
-        std::string candidate_gguf;
+        gguf_candidate.clear();
         if (std::filesystem::is_regular_file(model_path) && model_path.size() >= 5 &&
             model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
-            candidate_gguf = model_path;
+            gguf_candidate = model_path;
         } else if (std::filesystem::is_directory(model_dir)) {
             for (const auto &entry : std::filesystem::directory_iterator(model_dir)) {
                 std::string p = entry.path().string();
                 if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".gguf") == 0) {
-                    candidate_gguf = p;
+                    gguf_candidate = p;
                     break;
                 }
             }
         }
 
-        if (!candidate_gguf.empty()) {
-            auto tok_data = io::load_gguf_tokenizer(candidate_gguf);
+        if (!gguf_candidate.empty()) {
+            auto tok_data = io::load_gguf_tokenizer(gguf_candidate);
             if (tok_data.valid) {
                 tokenizer.load_from_gguf(tok_data);
                 std::cout << "[Serius] Loaded vocab (" << tokenizer.vocab_size() << " tokens) from GGUF "
-                          << candidate_gguf << "\n";
+                          << gguf_candidate << "\n";
             }
         }
     }
@@ -151,22 +156,22 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
     // If config.json is missing (common with GGUF-only distributions),
     // extract model dimensions directly from the GGUF metadata.
     if (!has_config_json) {
-        std::string candidate_gguf;
+        gguf_candidate.clear();
         if (std::filesystem::is_regular_file(model_path) && model_path.size() >= 5 &&
             model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
-            candidate_gguf = model_path;
+            gguf_candidate = model_path;
         } else if (std::filesystem::is_directory(model_dir)) {
             for (const auto &entry : std::filesystem::directory_iterator(model_dir)) {
                 std::string p = entry.path().string();
                 if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".gguf") == 0) {
-                    candidate_gguf = p;
+                    gguf_candidate = p;
                     break;
                 }
             }
         }
 
-        if (!candidate_gguf.empty()) {
-            auto mc = io::gguf_to_model_config(candidate_gguf);
+        if (!gguf_candidate.empty()) {
+            auto mc = io::gguf_to_model_config(gguf_candidate);
             if (mc.vocab_size > 0) {
                 config.vocab_size = mc.vocab_size;
                 config.hidden_size = mc.d_model;
@@ -182,7 +187,7 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
                 if (tokenizer.vocab_size() > 0) {
                     config.vocab_size = tokenizer.vocab_size();
                 }
-                std::cout << "[Serius] Loaded model config from GGUF metadata (" << candidate_gguf << ")\n";
+                std::cout << "[Serius] Loaded model config from GGUF metadata (" << gguf_candidate << ")\n";
             }
         }
     }
@@ -197,7 +202,12 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
 
     const distributed::DistributedTopology &topology =
         (out->dist != nullptr) ? out->dist->topology() : distributed::DistributedTopology::single_node();
-    auto model = std::make_unique<model::LLaMAModel>(config, topology);
+    // Packed-only GGUF decision (env override or automatic RAM-based — see
+    // io::gguf_packed_only_for). Must be known BEFORE construction so the
+    // big FP32 projection params can stay unallocated: this is what makes
+    // multi-billion-param GGUFs loadable on machines with ~24 GB RAM.
+    const bool defer_dense_params = !gguf_candidate.empty() && io::gguf_packed_only_for(gguf_candidate);
+    auto model = std::make_unique<model::LLaMAModel>(config, topology, defer_dense_params);
     report_mem_if_requested("model-constructed");
 
     if (std::filesystem::is_regular_file(model_path) && model_path.size() >= 5 &&
@@ -217,8 +227,10 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
         }
     }
 
-    // --gpu-layers N: partial offload of the first N blocks (llama.cpp
+    // --gpu-layers: partial offload of the first N blocks (llama.cpp
     // --n-gpu-layers style). N >= layer count falls through to full offload.
+    // gpu_layers < 0 ("auto", the default) picks the largest prefix that
+    // fits free VRAM when the full model doesn't — handled below.
     if (gpu_layers > 0 && gpu_mode != "cpu") {
         const size_t nl = static_cast<size_t>(gpu_layers);
         if (nl >= model->layers().size()) {
@@ -238,6 +250,24 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
                                : (gpu_mode == "cuda") ? infer::LlamaGpuMode::kCuda
                                                       : infer::LlamaGpuMode::kAuto;
     const auto gpu_dec = infer::resolve_llama_gpu(*model, gpu_mode_enum);
+
+    // --gpu-layers auto: the full model doesn't fit — offload the largest
+    // leading-layer prefix that does instead of dropping to CPU. Also
+    // covers forced --gpu cuda with insufficient VRAM (partial is still
+    // GPU); a failed plan falls through to the normal decision below.
+    if (gpu_layers < 0 && gpu_mode != "cpu" && gpu_dec.fit == infer::LlamaGpuFit::kInsufficientVram) {
+        const size_t n = infer::plan_partial_gpu_layers(*model);
+        const size_t total = model->layers().size();
+        if (n > 0 && n < total && infer::offload_llama_model_partial(*model, n)) {
+            std::cout << "[Serius] Auto partial GPU offload: " << n << "/" << total
+                      << " layers on GPU (full model needs ~" << gpu_dec.need_bytes / 1073741824.0
+                      << " GiB vs " << gpu_dec.free_bytes / 1073741824.0 << " GiB free)\n";
+            report_mem_if_requested("auto-partial-offload");
+            out->model = std::move(model);
+            return out;
+        }
+    }
+
     if (gpu_dec.use_gpu) {
         if (gpu_dec.fit == infer::LlamaGpuFit::kInsufficientVram) {
             std::cerr << "[Serius] Warning: GPU forced but estimate needs ~" << gpu_dec.need_bytes / 1073741824.0

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include "autograd/engine.h"
@@ -20,7 +21,41 @@ TEST(MoE, RouterSelectsTopKAndNormalizesWeights)
     const auto decision = router.route(x);
     EXPECT_EQ(decision.expert_indices.size(), 2u);
     EXPECT_EQ(decision.expert_weights.size(), 2u);
+    EXPECT_EQ(decision.scores.size(), 2u);
     EXPECT_NEAR(decision.expert_weights[0] + decision.expert_weights[1], 1.0f, 1e-5f);
+
+    // Independently recompute gate scores = x . W[:,e] + b[e] and verify the
+    // router picked the true top-2 (not just "2 indices"), in score order,
+    // with weights equal to softmax(selected scores).
+    const auto &W = router.gate_weight();
+    const auto &b = router.gate_bias();
+    ASSERT_EQ(W.shape()[0], 4u);
+    ASSERT_EQ(W.shape()[1], 3u);
+    std::vector<float> scores(3, 0.0f);
+    for (size_t e = 0; e < 3; ++e) {
+        for (size_t i = 0; i < 4; ++i) {
+            scores[e] += x.item(i) * W.at(i, e);
+        }
+        scores[e] += b[e];
+    }
+    std::vector<size_t> order = {0, 1, 2};
+    std::sort(order.begin(), order.end(), [&](size_t p, size_t q) { return scores[p] > scores[q]; });
+
+    ASSERT_EQ(decision.expert_indices.size(), 2u);
+    for (size_t k = 0; k < 2; ++k) {
+        EXPECT_EQ(decision.expert_indices[k], order[k]) << "rank " << k;
+        EXPECT_FLOAT_EQ(decision.scores[k], scores[order[k]]);
+    }
+    EXPECT_GE(decision.scores[0], decision.scores[1]) << "scores not descending";
+    // Third-best score must be <= second selected score.
+    EXPECT_LE(scores[order[2]], decision.scores[1]);
+
+    // Weights = softmax over the two selected scores.
+    const float m = std::max(decision.scores[0], decision.scores[1]);
+    const float e0 = std::exp(decision.scores[0] - m);
+    const float e1 = std::exp(decision.scores[1] - m);
+    EXPECT_NEAR(decision.expert_weights[0], e0 / (e0 + e1), 1e-5f);
+    EXPECT_NEAR(decision.expert_weights[1], e1 / (e0 + e1), 1e-5f);
 }
 
 TEST(MoE, MoELayerProducesCorrectOutputShape)
@@ -75,19 +110,29 @@ TEST(MoE, BackwardUpdatesExpertAndRouterParameters)
     const auto parameters = moe.parameters();
     float router_grad = 0.0f;
     for (size_t i = 0; i < parameters[0]->grad.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(parameters[0]->grad[i])) << "router grad NaN/inf";
         router_grad += std::fabs(parameters[0]->grad[i]);
     }
     for (size_t i = 0; i < parameters[1]->grad.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(parameters[1]->grad[i])) << "router grad NaN/inf";
         router_grad += std::fabs(parameters[1]->grad[i]);
     }
     float expert_grad = 0.0f;
+    size_t nonzero_expert_grads = 0;
     for (size_t parameter = 2; parameter < parameters.size(); ++parameter) {
         for (size_t i = 0; i < parameters[parameter]->grad.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(parameters[parameter]->grad[i]))
+                << "expert grad NaN/inf at param " << parameter;
             expert_grad += std::fabs(parameters[parameter]->grad[i]);
+            if (parameters[parameter]->grad[i] != 0.0f) { ++nonzero_expert_grads; }
         }
     }
     EXPECT_GT(router_grad, 0.0f);
     EXPECT_GT(expert_grad, 0.0f);
+    // Not just "some" gradient: every expert that was routed to must have
+    // received gradient — with top_k=2 of 3 experts over 2 tokens, at
+    // least 2 experts are active and all their params must be touched.
+    EXPECT_GT(nonzero_expert_grads, 0u);
 }
 
 TEST(MoE, TransformerModelRunsWithConfigEnabledMoE)

@@ -74,38 +74,92 @@ TEST(RoPE, NTKEffectiveBase)
 
 TEST(RoPE, PositionOffset)
 {
-    // Position offset should shift the rotation
+    // Position offset must shift the rotation: rope(x, pos_offset + i) with
+    // offset=O must equal rope(x, pos=i) with offset=0 evaluated at row O+i.
+    // Use identical input vectors at every position so only the position
+    // rotation differs.
     size_t d_head = 32;
     size_t seq_len = 4;
+    size_t offset = 10;
+    size_t long_len = seq_len + offset;
 
-    Tensor q1({seq_len, d_head});
-    Tensor k1({seq_len, d_head});
-    Tensor q2({seq_len, d_head});
-    Tensor k2({seq_len, d_head});
+    Tensor q_off({seq_len, d_head});
+    Tensor k_off({seq_len, d_head});
+    Tensor q_long({long_len, d_head});
+    Tensor k_long({long_len, d_head});
 
-    // Initialize with same values
     for (size_t i = 0; i < seq_len; ++i) {
         for (size_t j = 0; j < d_head; ++j) {
-            float val = static_cast<float>(i * d_head + j);
-            q1.at(i, j) = val;
-            k1.at(i, j) = val;
-            q2.at(i, j) = val;
-            k2.at(i, j) = val;
+            float val = static_cast<float>(j + 1);
+            q_off.at(i, j) = val;
+            k_off.at(i, j) = val;
+        }
+    }
+    for (size_t i = 0; i < long_len; ++i) {
+        for (size_t j = 0; j < d_head; ++j) {
+            float val = static_cast<float>(j + 1);
+            q_long.at(i, j) = val;
+            k_long.at(i, j) = val;
         }
     }
 
-    // Apply RoPE with different offsets
-    apply_rope(q1, k1, d_head, 10000.0f, 0);
-    apply_rope(q2, k2, d_head, 10000.0f, 10);
+    apply_rope(q_off, k_off, d_head, 10000.0f, offset);
+    apply_rope(q_long, k_long, d_head, 10000.0f, 0);
 
-    // Q with offset 10 should equal Q at pos 10 with offset 0
+    // Row i of the offset tensor (absolute position offset+i) must match
+    // row offset+i of the long tensor (absolute position offset+i).
     for (size_t i = 0; i < seq_len; ++i) {
         for (size_t j = 0; j < d_head; ++j) {
-            // q2[i] should match q1[i+10] if q1 had that length
-            // For simplicity, just check they are different
-            EXPECT_NE(q1.at(i, j), q2.at(i, j));
+            EXPECT_NEAR(q_off.at(i, j), q_long.at(offset + i, j), 1e-5f)
+                << "q mismatch at local row " << i << " dim " << j;
+            EXPECT_NEAR(k_off.at(i, j), k_long.at(offset + i, j), 1e-5f)
+                << "k mismatch at local row " << i << " dim " << j;
         }
     }
+
+    // Sanity: the offset must actually change the result vs positions 0..3.
+    bool differs = false;
+    for (size_t i = 0; i < seq_len && !differs; ++i) {
+        for (size_t j = 0; j < d_head; ++j) {
+            if (std::abs(q_off.at(i, j) - q_long.at(i, j)) > 1e-5f) {
+                differs = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(differs) << "Position offset had no effect";
+}
+
+TEST(RoPE, ZeroPositionIsIdentity)
+{
+    // At absolute position 0, theta = 0 -> cos = 1, sin = 0, so RoPE must
+    // leave row 0 of q and k bit-for-bit unchanged.
+    size_t d_head = 32;
+    size_t seq_len = 3;
+
+    Tensor q({seq_len, d_head});
+    Tensor k({seq_len, d_head});
+    for (size_t i = 0; i < seq_len; ++i) {
+        for (size_t j = 0; j < d_head; ++j) {
+            q.at(i, j) = static_cast<float>(i * 100 + j);
+            k.at(i, j) = static_cast<float>(j - i);
+        }
+    }
+    Tensor q_orig = q.copy();
+    Tensor k_orig = k.copy();
+
+    apply_rope(q, k, d_head, 10000.0f, 0);
+
+    for (size_t j = 0; j < d_head; ++j) {
+        EXPECT_FLOAT_EQ(q.at(0, j), q_orig.at(0, j)) << "q changed at pos 0, dim " << j;
+        EXPECT_FLOAT_EQ(k.at(0, j), k_orig.at(0, j)) << "k changed at pos 0, dim " << j;
+    }
+    // And at least one later row must actually have rotated.
+    bool rotated = false;
+    for (size_t j = 0; j < d_head && !rotated; ++j) {
+        rotated = std::abs(q.at(1, j) - q_orig.at(1, j)) > 1e-6f;
+    }
+    EXPECT_TRUE(rotated) << "RoPE had no effect at position 1";
 }
 
 TEST(RoPE, TrainingContextZero)

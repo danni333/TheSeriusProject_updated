@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -38,6 +40,44 @@ inline void unpack_two(uint8_t packed, uint8_t &a, uint8_t &b)
 {
     a = packed & 0x0F;
     b = (packed >> 4) & 0x0F;
+}
+
+/// Choose (scale, zero_point) for a block covering [lo, hi].
+/// Dequant is x = (q - zp) * scale with q in [0,15]; quantize is
+/// q = clamp(round(x/scale + zp), 0, 15). zp stays in [0,15] so the
+/// uint8 format is unchanged. Same-sign ranges get zp at the boundary
+/// (0 or 15) instead of being clamped into an inconsistent grid.
+inline void choose_int4_params(float lo, float hi, float &scale, uint8_t &zp)
+{
+    if (hi == lo) {
+        // Constant block: represent the value exactly.
+        // c > 0: scale=c, zp=0, q=1 -> (1-0)*c = c
+        // c < 0: scale=-c, zp=1, q=0 -> (0-1)*(-c) = c
+        // c = 0: scale=1, zp=0, q=0 -> 0
+        const float c = lo;
+        if (c > 0.0f) {
+            scale = c;
+            zp = 0;
+        } else if (c < 0.0f) {
+            scale = -c;
+            zp = 1;
+        } else {
+            scale = 1.0f;
+            zp = 0;
+        }
+        return;
+    }
+    if (lo >= 0.0f) {
+        scale = hi / 15.0f;
+        zp = 0;
+    } else if (hi <= 0.0f) {
+        scale = -lo / 15.0f;
+        zp = 15;
+    } else {
+        scale = (hi - lo) / 15.0f;
+        int z = static_cast<int>(std::lround(-lo / scale));
+        zp = static_cast<uint8_t>(std::max(0, std::min(15, z)));
+    }
 }
 
 // ---- Block-wise Quantization ----

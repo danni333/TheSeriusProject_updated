@@ -109,7 +109,11 @@ TEST_F(TrainingTest, FullTrainingStep)
 
     const float ZERO_LOSS = 0.0F;
     float initial_loss = loss->data.at({0});
+    EXPECT_TRUE(std::isfinite(initial_loss)) << "initial loss is not finite";
     EXPECT_GT(initial_loss, ZERO_LOSS);
+    // With a freshly initialized model the CE loss should be in the
+    // neighbourhood of ln(vocab_size) ~= 4.6, far below the worst case.
+    EXPECT_LT(initial_loss, 20.0F) << "initial loss " << initial_loss << " is implausibly high";
 
     autograd::backward(loss);
 
@@ -122,7 +126,21 @@ TEST_F(TrainingTest, FullTrainingStep)
     }
     EXPECT_TRUE(has_grad);
 
+    // The optimizer step must actually move the parameters — a nonzero
+    // checksum delta proves gradients flowed into the weights.
+    auto checksum = [&]() {
+        double s = 0.0;
+        for (auto *p : params) {
+            for (size_t i = 0; i < p->data.size(); ++i) {
+                s += static_cast<double>(p->data.item(i));
+            }
+        }
+        return s;
+    };
+    const double checksum_before = checksum();
     optimizer.step();
+    EXPECT_NE(checksum(), checksum_before)
+        << "optimizer.step() did not change any parameter";
 }
 
 TEST_F(TrainingTest, MixedPrecisionTrainingKeepsParametersFinite)

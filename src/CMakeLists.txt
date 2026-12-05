@@ -125,6 +125,8 @@ if(SERIUS_EXPERIMENTAL_RAG)
     target_sources(serius_core PRIVATE
         ../experimental/rag/vector_client.cpp
         ../experimental/rag/embeddings.cpp
+        ../experimental/rag/chunker.cpp
+        ../experimental/rag/bm25.cpp
         ../experimental/rag/retriever.cpp
     )
 endif()
@@ -350,7 +352,7 @@ target_include_directories(serius_core PUBLIC ${CMAKE_SOURCE_DIR}/experimental)
 target_link_libraries(serius_core PUBLIC spdlog::spdlog nlohmann_json::nlohmann_json httplib::httplib ${CMAKE_DL_LIBS})
 
 # --- Server library ---
-add_library(serius_server STATIC server/server.cpp server/server_generation.cpp server/server_ws.cpp server/static_files.cpp)
+add_library(serius_server STATIC server/server.cpp server/server_generation.cpp server/server_ws.cpp server/static_files.cpp server/gen_scheduler.cpp)
 target_link_libraries(serius_server PUBLIC serius_core httplib::httplib)
 target_include_directories(serius_server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -380,4 +382,7 @@ if(SERIUS_EXPERIMENTAL_INTERPRET)
 endif()
 if(SERIUS_EXPERIMENTAL_REASONING)
     target_sources(serius PRIVATE cli/cmd_think.cpp)
+endif()
+if(SERIUS_EXPERIMENTAL_RAG)
+    target_sources(serius PRIVATE cli/cmd_rag.cpp)
 endif()

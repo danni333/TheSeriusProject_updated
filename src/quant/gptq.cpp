@@ -167,17 +167,12 @@ GPTQQuantizedWeight gptq_quantize(const float *weights, size_t rows, size_t cols
                 w_max = std::max(w_max, val);
             }
 
+            // Same (scale, zp) selection as int4 blocks: keeps the
+            // dequant grid (q - zp)*scale consistent for same-sign and
+            // constant groups (the old clamp broke both cases).
             float scale;
             uint8_t zero_point;
-            if (w_max == w_min) {
-                scale = 1.0f;
-                zero_point = 0;
-            } else {
-                scale = (w_max - w_min) / 15.0f;
-                int zp = static_cast<int>(std::round(-w_min / scale));
-                zp = std::max(0, std::min(15, zp));
-                zero_point = static_cast<uint8_t>(zp);
-            }
+            choose_int4_params(w_min, w_max, scale, zero_point);
 
             size_t group_idx = i * num_groups_per_row + g;
             result.group_scales[group_idx] = scale;

@@ -73,13 +73,17 @@ TEST(AMPTest, ScaleGrowth)
     parameter->requires_grad = true;
     std::vector<Node *> params = {parameter};
 
-    // Step 1: No growth yet
+    // Step 1: counter = 1 < interval(2) -> no growth yet
     amp.unscale_and_update(params);
-    EXPECT_EQ(amp.current_scale(), 100.0F);
+    EXPECT_FLOAT_EQ(amp.current_scale(), 100.0F);
 
-    // Step 2: Growth should trigger
+    // Step 2: counter reaches interval -> scale doubles exactly (x2.0)
     amp.unscale_and_update(params);
-    EXPECT_GT(amp.current_scale(), 100.0F);
+    EXPECT_FLOAT_EQ(amp.current_scale(), 200.0F);
+
+    // Step 3: counter reset -> stays at 200 until next interval
+    amp.unscale_and_update(params);
+    EXPECT_FLOAT_EQ(amp.current_scale(), 200.0F);
 
     delete parameter;
 }

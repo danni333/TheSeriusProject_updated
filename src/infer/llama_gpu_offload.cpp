@@ -82,6 +82,72 @@ bool model_quant_layers(const model::LLaMAModel &model)
     return true;
 }
 
+/// Context positions per GPU layer budgeted for the KV cache when sizing a
+/// partial offload. The cache grows on demand past this — it is a planning
+/// assumption, not a cap.
+constexpr size_t kPartialKvContext = 4096;
+
+/// VRAM bytes one GPU-resident prefix layer costs under partial offload:
+/// packed QuantWeights when the repack supports them (same fast GEMV path
+/// as full offload), dense FP16 projections otherwise, plus the small FP16
+/// norms/biases that offload_llama_model_partial moves.
+size_t partial_layer_bytes(const model::LLaMAModel &model, size_t layer_idx)
+{
+    const auto &cfg = model.config();
+    const size_t hidden = cfg.hidden_size;
+    const size_t kv_dim = cfg.num_key_value_heads * (hidden / cfg.num_attention_heads);
+    size_t bytes = (3 * hidden + 2 * kv_dim) * 2;  // 2 LN + q/k/v bias, FP16
+    const auto &blk = model.layers()[layer_idx];
+    const quant::QuantWeight *ws[] = {&blk->qkv_w, &blk->gate_up_w, &blk->o_w, &blk->down_w};
+    bool all_quant = true;
+    size_t quant_bytes = 0;
+    for (const auto *qw : ws) {
+        if (!qw_gpu_supported(*qw)) {
+            all_quant = false;
+            break;
+        }
+        quant_bytes += quant_weight_bytes(*qw);
+    }
+    if (all_quant) {
+        return bytes + quant_bytes;
+    }
+    const size_t per_layer_params = hidden * hidden +      // q_proj
+                                    2 * hidden * kv_dim +  // k_proj + v_proj
+                                    hidden * hidden +      // o_proj
+                                    3 * hidden * cfg.intermediate_size;  // gate + up + down
+    return bytes + per_layer_params * 2;  // FP16
+}
+
+/// Raw (pre-margin) VRAM estimate for partial offload of the first
+/// `n_layers` blocks: FP16 embedding, per-layer weights/norms/biases, GPU
+/// KV cache budgeted at kPartialKvContext positions/layer, and the packed
+/// lm_head when it is GPU-resident (uploaded best-effort by the offload).
+size_t partial_raw_bytes(const model::LLaMAModel &model, size_t n_layers)
+{
+    const auto &cfg = model.config();
+    const size_t hidden = cfg.hidden_size;
+    const size_t kv_dim = cfg.num_key_value_heads * (hidden / cfg.num_attention_heads);
+    const size_t total = model.layers().size();
+    const size_t n = std::min(n_layers, total);
+    size_t bytes = cfg.vocab_size * hidden * 2;  // embed_tokens FP16
+    const size_t kv_layer = kPartialKvContext * kv_dim * 2 * 2;  // K+V, fp16
+    for (size_t i = 0; i < n; ++i) {
+        bytes += partial_layer_bytes(model, i) + kv_layer;
+    }
+    const auto *lq = model.lm_head_q();
+    if (lq != nullptr && lq->valid() && qw_gpu_supported(*lq)) {
+        bytes += quant_weight_bytes(*lq);
+    }
+    return bytes;
+}
+
+/// Same safety policy as plan_llama_gpu_offload: +20% + 256 MiB over the
+/// raw estimate, must fit in 95% of free VRAM.
+size_t partial_need_bytes(const model::LLaMAModel &model, size_t n_layers)
+{
+    return partial_raw_bytes(model, n_layers) * 6 / 5 + (size_t{256} << 20);
+}
+
 }  // namespace
 
 LlamaGpuPlan plan_llama_gpu_offload(const model::LLaMAModel &model)
@@ -218,6 +284,44 @@ size_t estimate_llama_params(const model::LLaMAModel &model)
                              hidden * hidden +      // o_proj
                              3 * hidden * inter;    // gate + up + down
     return cfg.vocab_size * hidden + cfg.num_hidden_layers * per_layer;
+}
+
+size_t estimate_partial_gpu_bytes(const model::LLaMAModel &model, size_t n_layers)
+{
+    return partial_raw_bytes(model, n_layers);
+}
+
+size_t plan_partial_gpu_layers(const model::LLaMAModel &model)
+{
+#ifdef SERIUS_USE_CUDA
+    if (std::getenv("SERIUS_NO_GPU") != nullptr || model.layers().size() < 2) {
+        return 0;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        return 0;
+    }
+    // Budget 80% of free VRAM: the remaining headroom absorbs KV-cache
+    // growth past the kPartialKvContext planning assumption, runtime
+    // scratch and allocator fragmentation — pushing to the edge is what
+    // makes decode collapse once the card saturates.
+    const size_t budget = free_b * 4 / 5;
+    const size_t total = model.layers().size();
+    size_t best = 0;
+    for (size_t n = 1; n <= total; ++n) {
+        if (partial_need_bytes(model, n) <= budget) {
+            best = n;
+        } else {
+            break;
+        }
+    }
+    // Partial offload keeps final norm + lm_head on the CPU suffix; with
+    // every layer on the GPU the full-offload path is the better fit.
+    return std::min(best, total - 1);
+#else
+    (void)model;
+    return 0;
+#endif
 }
 
 LlamaGpuDecision resolve_llama_gpu(const model::LLaMAModel &model, LlamaGpuMode mode)
@@ -460,6 +564,24 @@ bool offload_llama_model_partial(model::LLaMAModel &model, size_t n_layers)
         return false;  // 0 or "all" is handled by the full-offload path
     }
 
+#ifdef SERIUS_USE_CUDA
+    // Manual --gpu-layers bypasses plan_partial_gpu_layers: warn when the
+    // estimate exceeds free VRAM — saturating the card collapses decode.
+    // Read free VRAM BEFORE the uploads below consume it.
+    {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const size_t need = partial_need_bytes(model, n_layers);
+            if (need > free_b) {
+                std::fprintf(stderr,
+                             "[offload] warning: %zu GPU layers estimate ~%.1f GiB vs %.1f GiB free VRAM — "
+                             "expect slowdowns; try --gpu-layers auto\n",
+                             n_layers, need / 1073741824.0, free_b / 1073741824.0);
+            }
+        }
+    }
+#endif
+
     // Packed-quant prefix (v2): upload the fused QuantWeights for the GPU
     // layers — ~0.55 B/param vs ~4 B/param FP32, so many more layers fit and
     // the prefix runs the same fast GEMV kernels as full offload. Layers
@@ -478,42 +600,120 @@ bool offload_llama_model_partial(model::LLaMAModel &model, size_t n_layers)
         std::vector<uint8_t>().swap(qw.dev_bytes);
     };
     auto qw_ready = [](const quant::QuantWeight &qw) { return qw.gpu_data != nullptr && qw.dev_stride != 0; };
-    // FP16 param copies for the GPU prefix. cast() replaces the tensor, so
-    // the host side becomes FP16 too — fine: prefix params are never read
-    // by the CPU suffix (which only touches layers [n_layers, total)).
+
+    // Phase 1 — packed-weight uploads, before ANY model mutation. cudaMalloc
+    // failure here (forced --gpu-layers beyond free VRAM) must leave every
+    // host weight untouched so the CPU fallback stays valid; uploaded
+    // gpu_data pointers are rolled back on throw.
+    std::vector<quant::QuantWeight *> uploaded;
+    uploaded.reserve(n_layers * 4 + 1);
+    auto rollback_uploads = [&]() {
+        for (auto *qw : uploaded) {
+            be->free(qw->gpu_data);
+            qw->gpu_data = nullptr;
+            qw->dev_stride = 0;
+            std::vector<uint8_t>().swap(qw->dev_bytes);
+        }
+        uploaded.clear();
+    };
+    auto upload_qw_track = [&](quant::QuantWeight &qw) {
+        const bool had = qw.gpu_data != nullptr;
+        upload_qw(qw);
+        if (!had && qw.gpu_data != nullptr) {
+            uploaded.push_back(&qw);
+        }
+    };
+    std::vector<char> layer_quant(n_layers, 0);
+    try {
+        for (size_t i = 0; i < n_layers; ++i) {
+            auto &blk = model.layers()[i];
+            upload_qw_track(blk->qkv_w);
+            upload_qw_track(blk->gate_up_w);
+            upload_qw_track(blk->o_w);
+            upload_qw_track(blk->down_w);
+            layer_quant[i] = qw_ready(blk->qkv_w) && qw_ready(blk->gate_up_w) && qw_ready(blk->o_w) &&
+                             qw_ready(blk->down_w);
+        }
+        // norm_weight stays CPU-only (the suffix computes it there). The
+        // packed lm_head IS uploaded when possible: the logits GEMV is
+        // ~20-25% of CPU suffix time on large-vocab models and runs in
+        // <1 ms on GPU. Best-effort — a failed upload keeps the CPU path.
+        try {
+            upload_qw_track(model.lm_head_q());
+        } catch (...) {
+        }
+    } catch (...) {
+        rollback_uploads();
+        std::fprintf(stderr, "[offload] partial: GPU allocation failed — staying on CPU\n");
+        return false;
+    }
+
+    // A prefix layer with neither GPU-packed weights nor dense params has no
+    // usable weights at all (packed-only GGUF loads skip the dense copy when
+    // a QuantWeight exists, so a failed upload leaves the param empty).
+    // Bail BEFORE mutating anything — the CPU path still has every weight.
+    auto dense_ok = [](const model::LLaMABlock &blk) {
+        const core::autograd::Node *ps[] = {blk.q_proj.get(), blk.k_proj.get(), blk.v_proj.get(), blk.o_proj.get(),
+                                            blk.gate_proj.get(), blk.up_proj.get(), blk.down_proj.get()};
+        for (const auto *p : ps) {
+            if (p == nullptr || p->data.size() == 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    size_t quant_layers = 0, dense_layers = 0;
+    for (size_t i = 0; i < n_layers; ++i) {
+        if (layer_quant[i]) {
+            ++quant_layers;
+        } else if (dense_ok(*model.layers()[i])) {
+            ++dense_layers;
+        } else {
+            rollback_uploads();
+            std::fprintf(stderr,
+                         "[offload] partial: layer %zu has no GPU-packed or dense weights — staying on CPU\n", i);
+            return false;
+        }
+    }
+
+    // Phase 2 — param mutations. cast() replaces the tensor, so the host
+    // side becomes FP16 too — fine: prefix params are never read by the CPU
+    // suffix (which only touches layers [n_layers, total)).
     auto move_param_f16 = [](core::autograd::Node *p) {
-        if (p != nullptr) {
+        if (p != nullptr && p->data.size() > 0) {
             p->data = p->data.cast(hal::DType::Float16);
             p->data.set_device(hal::DeviceType::CUDA);
         }
     };
 
-    move_param_f16(model.embed_tokens_raw());
-    size_t quant_layers = 0, dense_layers = 0;
-    for (size_t i = 0; i < n_layers; ++i) {
-        auto &blk = model.layers()[i];
-        move_param_f16(blk->input_layernorm_weight.get());
-        move_param_f16(blk->q_bias.get());
-        move_param_f16(blk->k_bias.get());
-        move_param_f16(blk->v_bias.get());
-        move_param_f16(blk->post_attention_layernorm_weight.get());
-        upload_qw(blk->qkv_w);
-        upload_qw(blk->gate_up_w);
-        upload_qw(blk->o_w);
-        upload_qw(blk->down_w);
-        if (qw_ready(blk->qkv_w) && qw_ready(blk->gate_up_w) && qw_ready(blk->o_w) && qw_ready(blk->down_w)) {
-            ++quant_layers;
-        } else {
-            ++dense_layers;
-            move_param_f16(blk->q_proj.get());
-            move_param_f16(blk->k_proj.get());
-            move_param_f16(blk->v_proj.get());
-            move_param_f16(blk->o_proj.get());
-            move_param_f16(blk->gate_proj.get());
-            move_param_f16(blk->up_proj.get());
-            move_param_f16(blk->down_proj.get());
+    try {
+        move_param_f16(model.embed_tokens_raw());
+        for (size_t i = 0; i < n_layers; ++i) {
+            auto &blk = model.layers()[i];
+            move_param_f16(blk->input_layernorm_weight.get());
+            move_param_f16(blk->q_bias.get());
+            move_param_f16(blk->k_bias.get());
+            move_param_f16(blk->v_bias.get());
+            move_param_f16(blk->post_attention_layernorm_weight.get());
+            if (!layer_quant[i]) {
+                move_param_f16(blk->q_proj.get());
+                move_param_f16(blk->k_proj.get());
+                move_param_f16(blk->v_proj.get());
+                move_param_f16(blk->o_proj.get());
+                move_param_f16(blk->gate_proj.get());
+                move_param_f16(blk->up_proj.get());
+                move_param_f16(blk->down_proj.get());
+            }
         }
+    } catch (...) {
+        // Dense-param casts are not rolled back (same exposure as the
+        // full-offload path), but the packed uploads can be: host qw.bytes
+        // are still intact, so freeing gpu_data returns them to CPU use.
+        rollback_uploads();
+        std::fprintf(stderr, "[offload] partial: param upload failed — staying on CPU\n");
+        return false;
     }
+
     // Host packed weights of GPU-range layers are dead after upload: the CPU
     // suffix only touches layers [n_layers, total) and the GPU prefix reads
     // gpu_data. Releasing them saves ~0.5-1 B/param per GPU layer — the
@@ -534,20 +734,10 @@ bool offload_llama_model_partial(model::LLaMAModel &model, size_t n_layers)
         clear_qw_bytes(blk->up_w);
     }
 
-    // norm_weight stays CPU-only (the suffix computes it there). The packed
-    // lm_head IS uploaded when possible: the logits GEMV is ~20-25% of CPU
-    // suffix time on large-vocab models and runs in <1 ms on GPU. VRAM is
-    // not planned for the partial path — a failed upload just keeps the CPU
-    // logits path (gpu_data stays null).
-    try {
-        upload_qw(model.lm_head_q());
-    } catch (...) {
-    }
-
     partial_layers_registry()[&model] = n_layers;
     std::fprintf(stderr,
-                 "[offload] partial: %zu/%zu layers on GPU (%zu packed-quant, %zu dense-FP16; CPU suffix keeps FP32 "
-                 "host weights)\n",
+                 "[offload] partial: %zu/%zu layers on GPU (%zu packed-quant, %zu dense-FP16; CPU suffix runs "
+                 "packed/dense host weights)\n",
                  n_layers, total, quant_layers, dense_layers);
     return true;
 #else

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <vector>
@@ -47,6 +48,22 @@ TEST(LLaMAModel, ForwardShape)
     ASSERT_EQ(logits->data.shape().size(), 2u);
     EXPECT_EQ(logits->data.shape()[0], seq_len);
     EXPECT_EQ(logits->data.shape()[1], config.vocab_size);
+
+    logits->data.syncToHost();
+    for (size_t i = 0; i < logits->data.size(); ++i) {
+        EXPECT_TRUE(std::isfinite(logits->data[i])) << "non-finite logit at " << i;
+    }
+
+    // Determinism: identical input must give bitwise-identical logits.
+    serius::core::Tensor ids2({seq_len});
+    ids2[0] = 1.0f; ids2[1] = 2.0f; ids2[2] = 3.0f; ids2[3] = 4.0f;
+    serius::core::autograd::Node input2(std::move(ids2), false);
+    serius::core::autograd::Node *logits2 = model.forward(&input2);
+    logits2->data.syncToHost();
+    ASSERT_EQ(logits->data.size(), logits2->data.size());
+    for (size_t i = 0; i < logits->data.size(); ++i) {
+        EXPECT_FLOAT_EQ(logits->data[i], logits2->data[i]) << "nondeterministic logit at " << i;
+    }
 }
 
 TEST(LLaMAModel, LoadConfigFromString)

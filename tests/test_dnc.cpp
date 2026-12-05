@@ -78,16 +78,28 @@ TEST(DNCMemoryTest, CapacityDistinctSlots)
         mem.write(keys[s], values[s], /*write_strength=*/10.0f, /*free_gate=*/0.0f);
     }
 
-    // Read back: each should still be recognisable.
-    int recovered = 0;
+    // Read back: each readback must be closest (cosine similarity) to its own
+    // written value — all N slots recovered without cross-talk.
+    int correct = 0;
     for (size_t s = 0; s < N; ++s) {
         Tensor readback = mem.read(keys[s], /*read_strength=*/10.0f);
-        float sim = cosine_sim(readback, values[s], D);
-        if (sim > 0.7f) ++recovered;
+        size_t best_slot = 0;
+        float best_sim = -2.0f;
+        for (size_t t = 0; t < N; ++t) {
+            float sim = cosine_sim(readback, values[t], D);
+            if (sim > best_sim) {
+                best_sim = sim;
+                best_slot = t;
+            }
+        }
+        if (best_slot == s) ++correct;
+        // The winning similarity must also be strong in absolute terms —
+        // argmax correctness alone would pass even for a barely-positive sim.
+        EXPECT_GT(best_sim, 0.9f)
+            << "Slot " << s << " best cosine similarity is only " << best_sim;
     }
-    // At least half of the slots should be faithfully recovered.
-    EXPECT_GE(recovered, static_cast<int>(N) / 2)
-        << "Only " << recovered << "/" << N << " slots recovered";
+    EXPECT_EQ(correct, static_cast<int>(N))
+        << "Only " << correct << "/" << N << " slots correctly recovered";
 }
 
 // ---------------------------------------------------------------------------

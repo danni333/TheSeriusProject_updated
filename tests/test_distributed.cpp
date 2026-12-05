@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <future>
@@ -348,16 +350,31 @@ TEST(DistributedComm, Barrier)
     const int world_size = 4;
     auto comms = create_local_group(world_size);
 
+    // Each rank publishes its arrival before entering the barrier; the
+    // last rank is deliberately delayed. After barrier() returns every
+    // rank must observe all slots set — a barrier that released early
+    // would let the fast ranks see unset slots.
+    std::vector<std::atomic<int>> slots(world_size);
+    for (auto &s : slots) {
+        s.store(0, std::memory_order_relaxed);
+    }
+
     std::vector<std::thread> threads;
     for (int r = 0; r < world_size; ++r) {
         threads.emplace_back([&, r]() {
+            if (r == world_size - 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            slots[static_cast<size_t>(r)].store(r + 1, std::memory_order_release);
             comms[static_cast<size_t>(r)]->barrier();
+            for (int k = 0; k < world_size; ++k) {
+                EXPECT_EQ(slots[static_cast<size_t>(k)].load(std::memory_order_acquire), k + 1)
+                    << "rank " << r << " left barrier before rank " << k << " arrived";
+            }
         });
     }
 
     for (auto &t : threads) t.join();
-    // If we get here without deadlock, the barrier works
-    SUCCEED();
 }
 
 // ============================================================
@@ -439,6 +456,7 @@ TEST(PipelineTest, TwoStagePipeline)
     config.hidden_size = 4;
 
     std::vector<std::thread> threads;
+    std::vector<float> output(2 * 4, 0.0f);
 
     for (int r = 0; r < world_size; ++r) {
         threads.emplace_back([&, r]() {
@@ -464,7 +482,6 @@ TEST(PipelineTest, TwoStagePipeline)
 
             // Input data: 2 micro-batches of 4 elements each
             std::vector<float> input(2 * 4, 1.0f);
-            std::vector<float> output(2 * 4, 0.0f);
             std::vector<float> loss(2 * 4, 1.0f);
 
             pipeline.execute(fwd, bwd, input.data(), output.data(), loss.data());
@@ -472,8 +489,12 @@ TEST(PipelineTest, TwoStagePipeline)
     }
 
     for (auto &t : threads) t.join();
-    // If we get here without deadlock, the pipeline schedule works
-    SUCCEED();
+
+    // Each of the 2 stages applies fwd (x2) once: output must be input*4.
+    // A pipeline that dropped a stage's compute would leave stale values.
+    for (size_t i = 0; i < output.size(); ++i) {
+        EXPECT_FLOAT_EQ(output[i], 4.0f) << "pipeline output wrong at " << i;
+    }
 }
 
 TEST(PipelineTest, LossGradientPropagatesToFirstStage)

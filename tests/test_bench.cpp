@@ -9,14 +9,18 @@ namespace bench {
 
 TEST(BenchLatency, BenchSingleBasic)
 {
+    // "dummy_model.gguf" does not exist: bench_single documents the
+    // fallback as "metrics left at 0". Assert the fallback exactly —
+    // any nonzero/garbage value means the failure path silently produces
+    // fake-looking numbers.
     LatencyResult result = bench_single("dummy_model.gguf", "Hello world", 256);
 
-    EXPECT_GE(result.prompt_tokens, 0);
-    EXPECT_GE(result.generated_tokens, 0);
-    EXPECT_GE(result.ttft_ms, 0.0f);
-    EXPECT_GE(result.decode_tps, 0.0f);
-    EXPECT_GE(result.prefill_tps, 0.0f);
-    EXPECT_GE(result.total_ms, 0.0f);
+    EXPECT_EQ(result.prompt_tokens, 0);
+    EXPECT_EQ(result.generated_tokens, 0);
+    EXPECT_FLOAT_EQ(result.ttft_ms, 0.0f);
+    EXPECT_FLOAT_EQ(result.decode_tps, 0.0f);
+    EXPECT_FLOAT_EQ(result.prefill_tps, 0.0f);
+    EXPECT_FLOAT_EQ(result.total_ms, 0.0f);
 }
 
 TEST(BenchLatency, LatencyResultFields)
@@ -47,13 +51,15 @@ TEST(BenchThroughput, BenchThroughputBasic)
 
     ThroughputResult result = bench_throughput("dummy_model.gguf", prompts, 2, 3, 256);
 
-    EXPECT_GE(result.concurrent_users, 0);
-    EXPECT_GE(result.total_requests, 0);
-    EXPECT_GE(result.total_tokens, 0);
+    // Bookkeeping is exact even when no model loads: requests are counted
+    // up-front, tokens/latencies stay empty.
+    EXPECT_EQ(result.concurrent_users, 2);
+    EXPECT_EQ(result.total_requests, 6);
+    EXPECT_EQ(result.total_tokens, 0);
+    EXPECT_FLOAT_EQ(result.avg_latency_ms, 0.0f);
+    EXPECT_FLOAT_EQ(result.p99_latency_ms, 0.0f);
     EXPECT_GE(result.requests_per_sec, 0.0f);
-    EXPECT_GE(result.total_tokens_per_sec, 0.0f);
-    EXPECT_GE(result.avg_latency_ms, 0.0f);
-    EXPECT_GE(result.p99_latency_ms, 0.0f);
+    EXPECT_FLOAT_EQ(result.total_tokens_per_sec, 0.0f);
 }
 
 TEST(BenchThroughput, ThroughputResultFields)
@@ -78,13 +84,17 @@ TEST(BenchThroughput, ThroughputResultFields)
 
 TEST(BenchMemory, ProfileMemoryBasic)
 {
+    // Unresolvable path -> documented "7B FP32" fallback estimates.
+    // Assert the exact constants so the fallback branch is really tested.
     MemoryProfile profile = profile_memory("dummy_model.gguf", 512, 1);
 
-    EXPECT_GE(profile.vram_model_bytes, 0ull);
-    EXPECT_GE(profile.vram_kv_cache_bytes, 0ull);
-    EXPECT_GE(profile.vram_activations_bytes, 0ull);
-    EXPECT_GE(profile.vram_peak_bytes, 0ull);
-    EXPECT_GE(profile.ram_peak_bytes, 0ull);
+    const uint64_t GB = 1024ull * 1024ull * 1024ull;
+    EXPECT_EQ(profile.vram_model_bytes, 28ull * GB);
+    EXPECT_EQ(profile.vram_kv_cache_bytes, 1ull * GB);
+    EXPECT_EQ(profile.vram_activations_bytes, 512ull * 1024ull * 1024ull);
+    EXPECT_EQ(profile.vram_peak_bytes,
+              profile.vram_model_bytes + profile.vram_kv_cache_bytes + profile.vram_activations_bytes);
+    EXPECT_EQ(profile.ram_peak_bytes, 32ull * GB);
 }
 
 TEST(BenchMemory, MemoryProfileFields)
@@ -135,6 +145,10 @@ TEST(BenchReport, GenerateReportJSON)
     EXPECT_NE(json_report.find("\"latency\""), std::string::npos);
     EXPECT_NE(json_report.find("\"throughput\""), std::string::npos);
     EXPECT_NE(json_report.find("\"memory\""), std::string::npos);
+    // Values must actually be serialized, not just the keys.
+    EXPECT_NE(json_report.find("\"ttft_ms\": 150.0"), std::string::npos);
+    EXPECT_NE(json_report.find("\"decode_tps\": 80.0"), std::string::npos);
+    EXPECT_NE(json_report.find("\"requests_per_sec\": 10.0"), std::string::npos);
 }
 
 TEST(BenchReport, GenerateReportMarkdown)
@@ -170,6 +184,9 @@ TEST(BenchReport, GenerateReportMarkdown)
     EXPECT_NE(md_report.find("## Latency Metrics"), std::string::npos);
     EXPECT_NE(md_report.find("## Throughput Metrics"), std::string::npos);
     EXPECT_NE(md_report.find("## Memory Profile"), std::string::npos);
+    // Rendered values, not just section headers.
+    EXPECT_NE(md_report.find("| Time to First Token | 150.00 ms |"), std::string::npos);
+    EXPECT_NE(md_report.find("| Decode TPS | 80.00 tok/s |"), std::string::npos);
 }
 
 TEST(BenchReport, GenerateReportCSV)
@@ -202,8 +219,9 @@ TEST(BenchReport, GenerateReportCSV)
 
     EXPECT_FALSE(csv_report.empty());
     EXPECT_NE(csv_report.find("metric,value"), std::string::npos);
-    EXPECT_NE(csv_report.find("ttft_ms,"), std::string::npos);
-    EXPECT_NE(csv_report.find("decode_tps,"), std::string::npos);
+    EXPECT_NE(csv_report.find("ttft_ms,150"), std::string::npos);
+    EXPECT_NE(csv_report.find("decode_tps,80"), std::string::npos);
+    EXPECT_NE(csv_report.find("requests_per_sec,10"), std::string::npos);
 }
 
 }  // namespace bench

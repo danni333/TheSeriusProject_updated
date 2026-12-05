@@ -116,7 +116,8 @@ TEST(React, FullLoopWithTool)
                                     "You are a helpful assistant.", results, 1);
 
     EXPECT_NE(answer.find("Tokyo"), std::string::npos);
-    EXPECT_GE(model.calls(), 2u);
+    // Exactly 2 model calls: one action step + one final answer.
+    EXPECT_EQ(model.calls(), 2u);
 }
 
 TEST(React, MaxStepsForcesAnswer)
@@ -131,8 +132,10 @@ TEST(React, MaxStepsForcesAnswer)
     ReActEngine engine(model, 3);
     std::string answer = engine.run("Query", "Sys prompt", nullptr, 0);
 
-    // Should have called model max_steps times for the loop + 1 final.
-    EXPECT_GE(model.calls(), 3u);
+    // Should have called model exactly max_steps times for the loop + 1
+    // forced final answer = 4 calls; more means the loop didn't stop,
+    // fewer means it exited early without producing an answer.
+    EXPECT_EQ(model.calls(), 4u);
     EXPECT_FALSE(answer.empty());
 }
 
@@ -222,8 +225,11 @@ TEST(React, LlamaAgentModelGenerates)
     params.temperature = 1.0f;
     params.max_tokens = 8;
 
-    // Zero-initialized weights produce uniform logits; we only verify the
-    // plumbing runs end-to-end without crashing, twice (cache reuse path).
+    // Zero-initialized weights produce uniform logits -> the sampler may
+    // legitimately pick EOS on the first step, so an empty string is a
+    // valid outcome. What must hold: the full pipeline (tokenize ->
+    // prefill -> KV-cache decode -> detokenize) runs without crashing,
+    // twice (exercising the cache-reuse path).
     EXPECT_NO_THROW({ (void)adapter.generate("hello world", params); });
     EXPECT_NO_THROW({ (void)adapter.generate("second prompt", params); });
 }

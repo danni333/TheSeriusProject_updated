@@ -137,8 +137,19 @@ TEST(ImaginationTest, PlanBestActionSequenceSelection)
     std::vector<std::vector<Tensor>> candidates = {cand_neg, cand_pos};
     int best = engine.plan_best_action_sequence(wm, s0, candidates);
 
-    EXPECT_GE(best, 0);
-    EXPECT_LE(best, 1);
+    // The returned index must be the true argmax of cumulative discounted
+    // reward over the candidates — not just any in-range index.
+    float best_return = -1e30f;
+    int expected_best = -1;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        float ret = engine.imagine(wm, s0, candidates[i], /*gamma=*/0.99f).cumulative_reward;
+        if (ret > best_return) {
+            best_return = ret;
+            expected_best = static_cast<int>(i);
+        }
+    }
+    ASSERT_GE(expected_best, 0);
+    EXPECT_EQ(best, expected_best);
 }
 
 // ---------------------------------------------------------------------------

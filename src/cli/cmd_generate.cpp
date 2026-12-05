@@ -26,7 +26,12 @@ int cmd_generate(int argc, char **argv)
     parser.add_flag({"seed", "", "Random seed for sampling (0 = random)", true, "0"});
     parser.add_flag({"type", "", "Model type: 'llama', 'qwen', or 'transformer'", true, "llama"});
     parser.add_flag({"gpu", "", "GPU backend (auto/cpu/cuda)", true, "auto"});
-    parser.add_flag({"gpu-layers", "", "Partial GPU offload: layers on GPU, rest CPU (-1 = auto)", true, "-1"});
+    parser.add_flag({"gpu-layers",
+                     "",
+                     "Partial GPU offload: layers on GPU, rest CPU (auto/-1 = fit-based, 0 = off, N = force)",
+                     true,
+                     "-1"});
+    parser.add_flag({"requant", "", "Requantize Q8_0 layer weights at load: q41|q40", true, ""});
     parser.add_flag({"raw", "", "Do not format prompt with ChatML template", false, ""});
     parser.add_flag(
         {"embed-model", "", "Embedding model (GGUF/safetensors dir) enabling semantic scorers (--toxicity)", true, ""});
@@ -82,6 +87,11 @@ int cmd_generate(int argc, char **argv)
         "--gpu-layers",
         parser.get("gpu-layers"),
     };
+    const std::string requant = parser.get("requant");
+    if (!requant.empty()) {
+        args.push_back("--requant");
+        args.push_back(requant);
+    }
     const std::string embed_model = parser.get("embed-model");
     if (!embed_model.empty()) {
         args.push_back("--embed-model");

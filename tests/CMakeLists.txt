@@ -327,8 +327,7 @@ gtest_discover_tests(test_hal)
 gtest_discover_tests(test_server)
 gtest_discover_tests(test_e2e)
 if(SERIUS_USE_CUDA)
-    # test_cuda has a custom main (not gtest) — register as a plain test.
-    add_test(NAME test_cuda COMMAND test_cuda)
+    gtest_discover_tests(test_cuda)
     gtest_discover_tests(test_fused_cuda)
     # SERIUS_PREFILL_BATCH_CPU=1: the CPU batched-prefill kernels are opt-in
     # (pathologically slow on quantized GGUF weights), but this suite uses

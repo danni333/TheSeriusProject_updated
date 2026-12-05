@@ -184,7 +184,9 @@ TEST(Eval, PerplexityRunnerScoresRealTokens)
     EXPECT_EQ(r.scored_tokens, r.total_tokens - 1);
     EXPECT_EQ(r.chunks, 1u);
     EXPECT_TRUE(std::isfinite(r.mean_nll));
-    EXPECT_GT(r.perplexity, 0.0);
+    // Log-probs are <= 0, so mean NLL >= 0 and perplexity = exp(mean_nll) >= 1
+    EXPECT_GE(r.mean_nll, -1e-6);
+    EXPECT_GE(r.perplexity, 1.0 - 1e-4);
     EXPECT_GT(r.elapsed_seconds, 0.0);
 }
 
@@ -240,7 +242,8 @@ TEST(Eval, PerplexityRunnerMultiChunkCarryOver)
     // Carry-over context keeps continuity: still every token but the first scored.
     EXPECT_EQ(r.scored_tokens, r.total_tokens - 1);
     EXPECT_TRUE(std::isfinite(r.mean_nll));
-    EXPECT_GT(r.perplexity, 0.0);
+    EXPECT_GE(r.mean_nll, -1e-6);
+    EXPECT_GE(r.perplexity, 1.0 - 1e-4);
 }
 
 TEST(Eval, SaveCsvReport)

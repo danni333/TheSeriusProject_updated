@@ -107,7 +107,16 @@ int cmd_chat(int argc, char **argv)
     parser.add_flag({"system", "s", "System prompt", true, "You are a helpful AI assistant."});
     parser.add_flag({"raw", "", "Do not format prompt with ChatML template", false, ""});
     parser.add_flag({"gpu", "", "GPU backend (auto/cpu/cuda)", true, "auto"});
-    parser.add_flag({"gpu-layers", "", "Partial GPU offload: layers on GPU, rest CPU (-1 = auto)", true, "-1"});
+    parser.add_flag({"gpu-layers",
+                     "",
+                     "Partial GPU offload: layers on GPU, rest CPU (auto/-1 = fit-based, 0 = off, N = force)",
+                     true,
+                     "-1"});
+    parser.add_flag({"requant",
+                     "",
+                     "Requantize Q8_0 layer weights at load: q41|q40 (faster decode, some quality loss)",
+                     true,
+                     ""});
     parser.add_flag(
         {"embed-model", "", "Embedding model (GGUF/safetensors dir) enabling semantic scorers (--toxicity)", true, ""});
     parser.add_flag(
@@ -157,8 +166,27 @@ int cmd_chat(int argc, char **argv)
         return 1;
     }
 
+    // --gpu-layers accepts "auto" (fit-based, the default), "0" (never
+    // partial) or a positive layer count (forced manual offload).
+    int gpu_layers = -1;
+    {
+        const std::string gl = parser.get("gpu-layers");
+        if (!gl.empty() && gl != "auto") {
+            gpu_layers = std::atoi(gl.c_str());
+        }
+    }
+
     // Shared loader: hf:// resolution, tokenizer, config, weights, GPU offload.
-    auto loaded = load_llama_cli_model(model_path, gpu_mode, parser.get("quant"), parser.get_int("gpu-layers", -1));
+    // --requant maps onto the SERIUS_REQUANT env read by the GGUF loader.
+    if (const std::string rq = parser.get("requant"); !rq.empty()) {
+#if defined(_MSC_VER)
+        _putenv_s("SERIUS_REQUANT", rq.c_str());
+#else
+        setenv("SERIUS_REQUANT", rq.c_str(), 1);
+#endif
+    }
+
+    auto loaded = load_llama_cli_model(model_path, gpu_mode, parser.get("quant"), gpu_layers);
     if (!loaded) {
         return 1;
     }

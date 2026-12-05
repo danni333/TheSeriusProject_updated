@@ -69,7 +69,9 @@ TEST(QuantConversions, FP16BulkRoundtrip)
     for (size_t i = 0; i < N; ++i) {
         if (std::abs(src[i]) > 1e-6f) {
             float rel_error = std::abs(dst[i] - src[i]) / std::abs(src[i]);
-            EXPECT_LT(rel_error, 0.002f) << "Bulk FP16 roundtrip error at index " << i;
+            // float_to_half truncates the mantissa: worst-case relative
+            // error is just under 2^-10 ~= 9.77e-4.
+            EXPECT_LT(rel_error, 0.001f) << "Bulk FP16 roundtrip error at index " << i;
         }
     }
 }
@@ -82,8 +84,9 @@ TEST(QuantConversions, BF16Roundtrip)
         float back = bf16_to_float(b);
         if (std::abs(val) > 1e-6f) {
             float rel_error = std::abs(back - val) / std::abs(val);
-            // BF16 has less mantissa precision (7 bits) → allow ~1% error
-            EXPECT_LT(rel_error, 0.01f) << "BF16 roundtrip error too large for value " << val;
+            // BF16 has 7 explicit mantissa bits with round-to-nearest-even:
+            // worst-case relative error is half a ulp ~= 2^-9, allow 0.005.
+            EXPECT_LT(rel_error, 0.005f) << "BF16 roundtrip error too large for value " << val;
         } else {
             EXPECT_NEAR(back, val, 1e-4f);
         }
@@ -94,11 +97,17 @@ TEST(QuantConversions, BF16PreservesRange)
 {
     // BF16 has same exponent range as FP32 (8 bits)
     float large_values[] = {1e20f, -1e20f, 1e30f, -1e30f, 3.4e38f};
+    for (size_t i = 0; i < 4; ++i) {
+        // These are all well inside the BF16 range and must stay finite.
+        uint16_t b = float_to_bf16(large_values[i]);
+        float back = bf16_to_float(b);
+        EXPECT_TRUE(std::isfinite(back)) << "BF16 lost " << large_values[i];
+    }
     for (float val : large_values) {
         uint16_t b = float_to_bf16(val);
         float back = bf16_to_float(b);
-        // Just check that the order of magnitude is preserved
-        EXPECT_GT(std::abs(back), std::abs(val) * 0.9f) << "BF16 lost range for " << val;
+        // Round-to-nearest keeps at least 99% of the magnitude.
+        EXPECT_GT(std::abs(back), std::abs(val) * 0.99f) << "BF16 lost range for " << val;
     }
 }
 
@@ -137,18 +146,25 @@ TEST(QuantINT4, BlockQuantizeDequantize)
     std::vector<float> recovered(block_size);
     dequantize_block(block, recovered.data(), block_size);
 
+    // Rigorous bound: rounding of q contributes <= scale/2 and rounding of
+    // the zero_point contributes <= scale/2, so |err| <= scale (+ fp noise).
     for (size_t i = 0; i < block_size; ++i) {
         float abs_err = std::abs(recovered[i] - data[i]);
-        // INT4 with 16 levels over a range of ~3.1: step ≈ 0.2,  max error ≈ 0.1
-        EXPECT_LT(abs_err, 0.25f) << "Block quant error too large at index " << i << " original=" << data[i]
-                                  << " recovered=" << recovered[i];
+        EXPECT_LE(abs_err, block.scale * 1.001f + 1e-6f)
+            << "Block quant error at index " << i << " exceeds scale bound: original=" << data[i]
+            << " recovered=" << recovered[i] << " scale=" << block.scale;
     }
 }
 
-TEST(QuantINT4, BlockQuantizeConstantData)
+TEST(QuantINT4, BlockQuantizeSameSignRange)
 {
+    // All-positive block: the zero_point formula zp = round(-x_min/scale)
+    // clamps to 0, which must not corrupt reconstruction.
     const size_t block_size = 16;
-    std::vector<float> data(block_size, 3.14f);
+    std::vector<float> data(block_size);
+    for (size_t i = 0; i < block_size; ++i) {
+        data[i] = 1.0f + 0.05f * static_cast<float>(i);  // range [1.0, 1.75]
+    }
 
     QuantizedBlock block = quantize_block(data.data(), block_size);
 
@@ -156,8 +172,66 @@ TEST(QuantINT4, BlockQuantizeConstantData)
     dequantize_block(block, recovered.data(), block_size);
 
     for (size_t i = 0; i < block_size; ++i) {
-        EXPECT_TRUE(std::isfinite(recovered[i]));
+        float abs_err = std::abs(recovered[i] - data[i]);
+        EXPECT_LE(abs_err, block.scale * 1.001f + 1e-6f)
+            << "Same-sign block quant error at index " << i << ": original=" << data[i]
+            << " recovered=" << recovered[i] << " scale=" << block.scale
+            << " zero_point=" << static_cast<int>(block.zero_point);
     }
+}
+
+TEST(QuantINT4, BlockQuantizeConstantData)
+{
+    const size_t block_size = 16;
+    const float value = 3.14f;
+    std::vector<float> data(block_size, value);
+
+    QuantizedBlock block = quantize_block(data.data(), block_size);
+
+    std::vector<float> recovered(block_size);
+    dequantize_block(block, recovered.data(), block_size);
+
+    // A constant block must round-trip to that constant — isfinite alone
+    // would not catch a block that dequantizes to zeros.
+    for (size_t i = 0; i < block_size; ++i) {
+        EXPECT_NEAR(recovered[i], value, 0.05f) << "Constant block lost at index " << i;
+    }
+}
+
+TEST(QuantINT4, BlockQuantizeAllNegativeRange)
+{
+    // Symmetric counterpart of the all-positive case: zero_point must clamp
+    // at 15 without corrupting reconstruction.
+    const size_t block_size = 16;
+    std::vector<float> data(block_size);
+    for (size_t i = 0; i < block_size; ++i) {
+        data[i] = -1.75f + 0.05f * static_cast<float>(i);  // range [-1.75, -1.0]
+    }
+
+    QuantizedBlock block = quantize_block(data.data(), block_size);
+
+    std::vector<float> recovered(block_size);
+    dequantize_block(block, recovered.data(), block_size);
+
+    for (size_t i = 0; i < block_size; ++i) {
+        float abs_err = std::abs(recovered[i] - data[i]);
+        EXPECT_LE(abs_err, block.scale * 1.001f + 1e-6f)
+            << "All-negative block error at index " << i << ": original=" << data[i]
+            << " recovered=" << recovered[i] << " scale=" << block.scale
+            << " zero_point=" << static_cast<int>(block.zero_point);
+    }
+}
+
+TEST(QuantINT4, BlockQuantizeSingleElement)
+{
+    // Degenerate count=1 block hits the same x_max == x_min path.
+    float data[1] = {2.5f};
+    QuantizedBlock block = quantize_block(data, 1);
+
+    float recovered[1];
+    dequantize_block(block, recovered, 1);
+
+    EXPECT_NEAR(recovered[0], 2.5f, 0.05f);
 }
 
 // ============================================================
@@ -183,14 +257,19 @@ TEST(QuantINT4, TensorQuantizeDequantize)
     std::vector<float> recovered(N);
     dequantize_tensor(qt, recovered.data());
 
-    // Check that the absolute error is bounded uniformly across the tensor
+    // Rigorous bound: per-element error is bounded by the scale of the block
+    // containing it (quantization + zero_point rounding each contribute
+    // <= scale/2). Using the actual per-block scales instead of a constant.
+    float max_scale = 0.0f;
+    for (float s : qt.scales) max_scale = std::max(max_scale, s);
     float max_abs_error = 0.0f;
     for (size_t i = 0; i < N; ++i) {
         float abs_error = std::abs(recovered[i] - data[i]);
         max_abs_error = std::max(max_abs_error, abs_error);
     }
-    // INT4 step size for range [-2, 2] is ~0.26, max absolute error should be < 0.30
-    EXPECT_LT(max_abs_error, 0.30f) << "Tensor INT4 max absolute error too large";
+    EXPECT_LE(max_abs_error, max_scale * 1.001f + 1e-6f)
+        << "Tensor INT4 max absolute error " << max_abs_error
+        << " exceeds max block scale " << max_scale;
 }
 
 TEST(QuantINT4, TensorQuantizeNonAlignedSize)
@@ -211,8 +290,16 @@ TEST(QuantINT4, TensorQuantizeNonAlignedSize)
     std::vector<float> recovered(N);
     dequantize_tensor(qt, recovered.data());
 
+    // Same rigorous bound as the aligned case: error per element <= the
+    // scale of its containing block. Note the last block (elements 32..49)
+    // is all-positive — this exercises the zero_point clamp path.
+    float max_scale = 0.0f;
+    for (float s : qt.scales) max_scale = std::max(max_scale, s);
     for (size_t i = 0; i < N; ++i) {
         EXPECT_TRUE(std::isfinite(recovered[i])) << "Non-finite at index " << i;
+        EXPECT_LE(std::abs(recovered[i] - data[i]), max_scale * 1.001f + 1e-6f)
+            << "Non-aligned block error at index " << i << ": original=" << data[i]
+            << " recovered=" << recovered[i];
     }
 }
 
@@ -277,19 +364,22 @@ TEST(QuantDequantMatmul, AccuracyVsFP32)
         }
     }
 
-    // Compare — allow some error from quantization
+    // Rigorous error bound: each dequantized weight errs by at most its
+    // block scale, so |ΔY[i,j]| <= scale[j] * sum_k |X[i,k]|  (one block
+    // per row here since block_size == K).
+    std::vector<float> x_abs_rows(M, 0.0f);
+    for (int i = 0; i < M; ++i) {
+        for (int k = 0; k < K; ++k) {
+            x_abs_rows[i] += std::abs(X[i * K + k]);
+        }
+    }
     for (int i = 0; i < M; ++i) {
         for (int j = 0; j < N; ++j) {
-            float ref = Y_ref[i * N + j];
-            float actual = Y_quant[i * N + j];
-            // Use hybrid absolute/relative error for matrix multiplication
-            float abs_err = std::abs(actual - ref);
-            float rel_err = abs_err / (std::abs(ref) + 1e-5f);
-
-            // Allow larger absolute error if relative error is small, and vice versa
-            EXPECT_TRUE(abs_err < 0.5f || rel_err < 0.15f)
-                << "Dequant matmul error at (" << i << "," << j << "): ref=" << ref << " actual=" << actual
-                << " (abs_err=" << abs_err << ", rel_err=" << rel_err << ")";
+            float abs_err = std::abs(Y_quant[i * N + j] - Y_ref[i * N + j]);
+            float bound = scales[j * blocks_per_row] * x_abs_rows[i] * 1.001f + 1e-4f;
+            EXPECT_LE(abs_err, bound)
+                << "Dequant matmul error at (" << i << "," << j << "): ref=" << Y_ref[i * N + j]
+                << " actual=" << Y_quant[i * N + j] << " abs_err=" << abs_err << " bound=" << bound;
         }
     }
 }
@@ -424,8 +514,9 @@ TEST(QuantFP8, E4M3RoundtripTypicalValues)
         float back = fp8_e4m3_to_float(fp8);
         if (std::abs(val) > 0.01f && std::abs(val) <= 448.0f) {
             float rel_error = std::abs(back - val) / std::abs(val);
-            // E4M3 has 3 mantissa bits -> ~12.5% precision per step
-            EXPECT_LT(rel_error, 0.15f) << "FP8 E4M3 roundtrip error too large for value " << val
+            // E4M3 has 3 mantissa bits, round-to-nearest-even: worst-case
+            // relative error is half a ulp = 2^-4 = 0.0625.
+            EXPECT_LT(rel_error, 0.07f) << "FP8 E4M3 roundtrip error too large for value " << val
                                         << " got " << back;
         }
     }
@@ -433,17 +524,15 @@ TEST(QuantFP8, E4M3RoundtripTypicalValues)
 
 TEST(QuantFP8, E4M3ClampOverflow)
 {
-    // Values > 448 should clamp to max representable
+    // Values > 448 should clamp to the max representable value exactly.
     uint8_t fp8 = float_to_fp8_e4m3(1000.0f);
     float back = fp8_e4m3_to_float(fp8);
-    EXPECT_LE(back, 448.0f);
-    EXPECT_GT(back, 400.0f);
+    EXPECT_FLOAT_EQ(back, 448.0f);
 
     // Negative overflow
     fp8 = float_to_fp8_e4m3(-1000.0f);
     back = fp8_e4m3_to_float(fp8);
-    EXPECT_GE(back, -448.0f);
-    EXPECT_LT(back, -400.0f);
+    EXPECT_FLOAT_EQ(back, -448.0f);
 }
 
 TEST(QuantFP8, E4M3Zero)
@@ -474,7 +563,8 @@ TEST(QuantFP8, E4M3BulkRoundtrip)
     for (size_t i = 0; i < N; ++i) {
         if (std::abs(src[i]) > 0.1f) {
             float rel_error = std::abs(dst[i] - src[i]) / std::abs(src[i]);
-            EXPECT_LT(rel_error, 0.15f) << "Bulk FP8 E4M3 error at index " << i;
+            // E4M3 half-ulp bound is 0.0625; allow small margin.
+            EXPECT_LT(rel_error, 0.07f) << "Bulk FP8 E4M3 error at index " << i;
         }
     }
 }
@@ -491,8 +581,9 @@ TEST(QuantFP8, E5M2RoundtripTypicalValues)
         float back = fp8_e5m2_to_float(fp8);
         if (std::abs(val) > 0.01f && std::abs(val) <= 57344.0f) {
             float rel_error = std::abs(back - val) / std::abs(val);
-            // E5M2 has 2 mantissa bits -> ~25% precision per step
-            EXPECT_LT(rel_error, 0.35f) << "FP8 E5M2 roundtrip error too large for value " << val
+            // E5M2 has 2 mantissa bits, round-to-nearest-even: worst-case
+            // relative error is half a ulp = 2^-3 = 0.125.
+            EXPECT_LT(rel_error, 0.13f) << "FP8 E5M2 roundtrip error too large for value " << val
                                         << " got " << back;
         }
     }
@@ -505,7 +596,7 @@ TEST(QuantFP8, E5M2PreservesWiderRange)
     for (float val : large_values) {
         uint8_t fp8 = float_to_fp8_e5m2(val);
         float back = fp8_e5m2_to_float(fp8);
-        EXPECT_GT(std::abs(back), std::abs(val) * 0.5f) << "E5M2 lost too much range for " << val;
+        EXPECT_GT(std::abs(back), std::abs(val) * 0.85f) << "E5M2 lost too much range for " << val;
     }
 }
 
@@ -514,6 +605,43 @@ TEST(QuantFP8, E5M2Infinity)
     uint8_t fp8 = float_to_fp8_e5m2(100000.0f);  // > 57344 -> inf
     float back = fp8_e5m2_to_float(fp8);
     EXPECT_TRUE(std::isinf(back));
+}
+
+TEST(QuantFP8, E4M3BoundaryValues)
+{
+    // Exactly at max: must round-trip, not clamp.
+    EXPECT_FLOAT_EQ(fp8_e4m3_to_float(float_to_fp8_e4m3(448.0f)), 448.0f);
+    // Just above max: clamps to 448.
+    EXPECT_FLOAT_EQ(fp8_e4m3_to_float(float_to_fp8_e4m3(449.0f)), 448.0f);
+    // Deep subnormal range: below half the min subnormal -> signed zero.
+    EXPECT_EQ(fp8_e4m3_to_float(float_to_fp8_e4m3(0.0004f)), 0.0f);
+    // NaN must round-trip as NaN, not as a number.
+    float nan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_TRUE(std::isnan(fp8_e4m3_to_float(float_to_fp8_e4m3(nan))));
+}
+
+TEST(QuantFP8, E5M2BoundaryValues)
+{
+    // Exactly at max (57344 = 2^15 * 1.75): finite, must not become inf.
+    float at_max = fp8_e5m2_to_float(float_to_fp8_e5m2(57344.0f));
+    EXPECT_FLOAT_EQ(at_max, 57344.0f);
+    // Just above max: infinity.
+    EXPECT_TRUE(std::isinf(fp8_e5m2_to_float(float_to_fp8_e5m2(57345.0f))));
+    // NaN must round-trip as NaN.
+    float nan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_TRUE(std::isnan(fp8_e5m2_to_float(float_to_fp8_e5m2(nan))));
+}
+
+TEST(QuantFP8, E4M3SmallestSubnormal)
+{
+    // The smallest E4M3 subnormal is 2^-9 = 1/512 ~= 0.00195.
+    // Half of it or less must flush to zero; just above must stay nonzero.
+    uint8_t tiny = float_to_fp8_e4m3(0.001f);  // < 0.00195 but > half -> subnormal path
+    float back = fp8_e4m3_to_float(tiny);
+    EXPECT_TRUE(std::isfinite(back));
+    EXPECT_GE(back, 0.0f);
+    // And a value that must flush: < 2^-10
+    EXPECT_EQ(fp8_e4m3_to_float(float_to_fp8_e4m3(0.0009f)), 0.0f);
 }
 
 TEST(QuantFP8, E5M2BulkRoundtrip)
@@ -534,7 +662,8 @@ TEST(QuantFP8, E5M2BulkRoundtrip)
     for (size_t i = 0; i < N; ++i) {
         if (std::abs(src[i]) > 1.0f) {
             float rel_error = std::abs(dst[i] - src[i]) / std::abs(src[i]);
-            EXPECT_LT(rel_error, 0.35f) << "Bulk FP8 E5M2 error at index " << i;
+            // E5M2 half-ulp bound is 0.125; allow small margin.
+            EXPECT_LT(rel_error, 0.13f) << "Bulk FP8 E5M2 error at index " << i;
         }
     }
 }
@@ -566,8 +695,9 @@ TEST(QuantFP8, BlockwiseScalingE4M3)
             max_rel_error = std::max(max_rel_error, rel);
         }
     }
-    // With block scaling, error should be significantly reduced
-    EXPECT_LT(max_rel_error, 0.15f) << "Block-wise FP8 E4M3 max relative error too large";
+    // Block scaling keeps every element in the normal FP8 range here, so
+    // the E4M3 half-ulp bound (0.0625) applies to the relative error.
+    EXPECT_LT(max_rel_error, 0.07f) << "Block-wise FP8 E4M3 max relative error too large";
 }
 
 TEST(QuantFP8, TensorQuantizeDequantizeE4M3)
@@ -596,7 +726,7 @@ TEST(QuantFP8, TensorQuantizeDequantizeE4M3)
             max_rel_error = std::max(max_rel_error, rel);
         }
     }
-    EXPECT_LT(max_rel_error, 0.15f) << "Tensor FP8 E4M3 max relative error too large";
+    EXPECT_LT(max_rel_error, 0.07f) << "Tensor FP8 E4M3 max relative error too large";
 }
 
 TEST(QuantFP8, DequantMatmulMatchesReference)
@@ -650,10 +780,10 @@ TEST(QuantFP8, DequantMatmulE5M2)
     fp8_dequant_matmul(fp8_data.data(), scales.data(), X.data(), Y.data(), M, N, K, block_size,
                        /*use_e4m3=*/false);
 
-    // Constant weights: Y[i,j] ≈ K * dequant(0.5) — check it's finite and positive.
+    // W = 0.5, X = 1, K = 32: 0.5 is exactly representable in E5M2 and the
+    // block scale cancels exactly, so every output must equal K * 0.5 = 16.
     for (float v : Y) {
-        EXPECT_GT(v, 0.0f);
-        EXPECT_LT(v, static_cast<float>(K) * 2.0f);
+        EXPECT_NEAR(v, 16.0f, 1e-2f);
     }
 }
 
@@ -724,11 +854,11 @@ TEST(QuantAWQ, CollectActivationStats)
     EXPECT_EQ(stats.channel_magnitudes.size(), (size_t)3);
 
     // Channel 0: mean(|1,2,3,4|) = 2.5
-    EXPECT_NEAR(stats.channel_magnitudes[0], 2.5f, 1e-5f);
+    EXPECT_NEAR(stats.channel_magnitudes[0], 2.5f, 1e-6f);
     // Channel 1: mean(|0.1,0.2,0.3,0.4|) = 0.25
-    EXPECT_NEAR(stats.channel_magnitudes[1], 0.25f, 1e-5f);
+    EXPECT_NEAR(stats.channel_magnitudes[1], 0.25f, 1e-6f);
     // Channel 2: mean(|0.5,0.6,0.7,0.8|) = 0.65
-    EXPECT_NEAR(stats.channel_magnitudes[2], 0.65f, 1e-5f);
+    EXPECT_NEAR(stats.channel_magnitudes[2], 0.65f, 1e-6f);
 }
 
 TEST(QuantAWQ, ComputeScales)
@@ -740,13 +870,25 @@ TEST(QuantAWQ, ComputeScales)
     std::vector<float> scales = compute_awq_scales(stats, 0.5f);
     EXPECT_EQ(scales.size(), (size_t)3);
 
-    // Channel 0 has highest magnitude (10.0), normalized = 1.0, scale = 1.0^0.5 = 1.0
-    EXPECT_NEAR(scales[0], 1.0f, 0.01f);
-    // Channel 1 has lowest (1.0), normalized = 0.1, scale = 0.1^0.5 ≈ 0.316
-    EXPECT_LT(scales[1], scales[0]);
-    // Channel 2 is middle (5.0), normalized = 0.5, scale = 0.5^0.5 ≈ 0.707
-    EXPECT_LT(scales[2], scales[0]);
-    EXPECT_GT(scales[2], scales[1]);
+    // s_j = clamp(normalized_j^alpha, 0.01, 100) with normalized = mag/max:
+    // ch0: (10/10)^0.5 = 1.0, ch1: (1/10)^0.5 = sqrt(0.1), ch2: (5/10)^0.5 = sqrt(0.5)
+    EXPECT_FLOAT_EQ(scales[0], 1.0f);
+    EXPECT_NEAR(scales[1], 0.316227766f, 1e-5f);
+    EXPECT_NEAR(scales[2], 0.707106781f, 1e-5f);
+}
+
+TEST(QuantAWQ, ComputeScalesZeroMagnitude)
+{
+    // All-zero activations: max_mag <= 0 must yield neutral scales, not NaN.
+    ActivationStats stats;
+    stats.num_channels = 4;
+    stats.channel_magnitudes = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    std::vector<float> scales = compute_awq_scales(stats, 0.5f);
+    ASSERT_EQ(scales.size(), (size_t)4);
+    for (size_t i = 0; i < scales.size(); ++i) {
+        EXPECT_FLOAT_EQ(scales[i], 1.0f) << "scale " << i << " not neutral";
+    }
 }
 
 TEST(QuantAWQ, QuantizeDequantizeAccuracy)
@@ -774,13 +916,18 @@ TEST(QuantAWQ, QuantizeDequantizeAccuracy)
     std::vector<float> recovered(rows * cols);
     awq_dequantize(awq, recovered.data());
 
-    float max_abs_error = 0.0f;
-    for (size_t i = 0; i < rows * cols; ++i) {
-        float err = std::abs(recovered[i] - weights[i]);
-        max_abs_error = std::max(max_abs_error, err);
+    // Rigorous per-element bound: INT4 dequant error <= block scale of the
+    // scaled weights, divided by the channel scale when un-scaling.
+    // quantized.block_size = 8 covers exactly one row (cols = 8).
+    size_t bs = awq.quantized.block_size;
+    for (size_t i = 0; i < rows; ++i) {
+        for (size_t j = 0; j < cols; ++j) {
+            float err = std::abs(recovered[i * cols + j] - weights[i * cols + j]);
+            float bound = awq.quantized.scales[(i * cols + j) / bs] / awq.channel_scales[j] * 1.001f + 1e-4f;
+            EXPECT_LE(err, bound) << "AWQ dequant error at (" << i << "," << j << "): err=" << err
+                                  << " bound=" << bound;
+        }
     }
-    // INT4 quantization error should be bounded
-    EXPECT_LT(max_abs_error, 0.6f) << "AWQ dequantized max error too large";
 }
 
 TEST(QuantAWQ, MatmulAccuracy)
@@ -823,13 +970,20 @@ TEST(QuantAWQ, MatmulAccuracy)
         }
     }
 
+    // Rigorous bound: |ΔY[i,j]| <= sum_k |X[i,k]| * (block_scale[j] / s_k),
+    // since each dequantized weight errs by at most its INT4 block scale
+    // (one 8-element block per row: K == block_size == 8).
     for (size_t i = 0; i < M; ++i) {
         for (size_t j = 0; j < N; ++j) {
             float abs_err = std::abs(Y_awq[i * N + j] - Y_ref[i * N + j]);
-            float rel_err = abs_err / (std::abs(Y_ref[i * N + j]) + 1e-5f);
-            EXPECT_TRUE(abs_err < 1.0f || rel_err < 0.20f)
+            float bound = 0.0f;
+            for (size_t k = 0; k < K; ++k) {
+                bound += std::abs(X[i * K + k]) * awq.quantized.scales[j] / awq.channel_scales[k];
+            }
+            bound = bound * 1.001f + 1e-4f;
+            EXPECT_LE(abs_err, bound)
                 << "AWQ matmul error at (" << i << "," << j << "): ref=" << Y_ref[i * N + j]
-                << " actual=" << Y_awq[i * N + j];
+                << " actual=" << Y_awq[i * N + j] << " abs_err=" << abs_err << " bound=" << bound;
         }
     }
 }
@@ -947,7 +1101,10 @@ TEST(QuantGPTQ, MatmulAccuracy)
         for (size_t j = 0; j < N; ++j) {
             float abs_err = std::abs(Y_gptq[i * N + j] - Y_ref[i * N + j]);
             float rel_err = abs_err / (std::abs(Y_ref[i * N + j]) + 1e-5f);
-            EXPECT_TRUE(abs_err < 1.0f || rel_err < 0.20f)
+            // GPTQ error-compensation can push weights outside the group's
+            // [min,max], so the bound is looser than plain INT4 but still
+            // far tighter than the previous 1.0/0.20.
+            EXPECT_TRUE(abs_err < 0.5f || rel_err < 0.15f)
                 << "GPTQ matmul error at (" << i << "," << j << "): ref=" << Y_ref[i * N + j]
                 << " actual=" << Y_gptq[i * N + j];
         }

@@ -92,18 +92,27 @@ TEST(AutogradTest, MatMulGrad)
 
     autograd::backward(loss);
 
-    float numeric_grad = compute_numeric_gradient(
-        [&]() {
-            Tensor res = blas::matmul(a->data, b->data);
-            float s_sum = 0.0F;
-            for (std::size_t i = 0; i < res.size(); ++i) {
-                s_sum += res[i];
-            }
-            return s_sum;
-        },
-        a->data[0]);
+    // Numeric gradient must match EVERY element of both operands' grads,
+    // not just a single element.
+    auto loss_of = [&]() {
+        Tensor res = blas::matmul(a->data, b->data);
+        float s_sum = 0.0F;
+        for (std::size_t i = 0; i < res.size(); ++i) {
+            s_sum += res[i];
+        }
+        return s_sum;
+    };
 
-    EXPECT_NEAR(a->grad[0], numeric_grad, 5e-3);
+    for (std::size_t i = 0; i < a->data.size(); ++i) {
+        float numeric_grad = compute_numeric_gradient(loss_of, a->data[i]);
+        EXPECT_NEAR(a->grad[i], numeric_grad, 5e-3)
+            << "grad mismatch at a->data[" << i << "]";
+    }
+    for (std::size_t i = 0; i < b->data.size(); ++i) {
+        float numeric_grad = compute_numeric_gradient(loss_of, b->data[i]);
+        EXPECT_NEAR(b->grad[i], numeric_grad, 5e-3)
+            << "grad mismatch at b->data[" << i << "]";
+    }
 
     delete a;
     delete b;

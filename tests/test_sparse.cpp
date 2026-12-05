@@ -57,6 +57,13 @@ TEST(SparseAttention, DynamicSparseThreshold)
     EXPECT_EQ(result.output.shape()[1], d_model);
     EXPECT_GE(result.sparsity_ratio, 0.0f);
     EXPECT_LE(result.sparsity_ratio, 1.0f);
+
+    // V is all ones -> every output element is a convex combination of 1.0
+    for (size_t i = 0; i < seq_len; ++i) {
+        for (size_t j = 0; j < d_model; ++j) {
+            EXPECT_NEAR(result.output.at({i, j}), 1.0f, 1e-6f);
+        }
+    }
 }
 
 TEST(SparseAttention, DynamicSparseTopK)
@@ -81,9 +88,18 @@ TEST(SparseAttention, DynamicSparseTopK)
     EXPECT_EQ(result.output.shape()[0], seq_len);
     EXPECT_EQ(result.output.shape()[1], d_model);
 
-    // Each query should have at most 3 active keys
+    // Each query should have at most 3 active keys (and at least 1: the
+    // causal self-attention key is always kept by top-k selection)
     for (const auto& keys : result.active_keys) {
-        EXPECT_LE(keys.size(), 3);
+        EXPECT_GE(keys.size(), 1u);
+        EXPECT_LE(keys.size(), 3u);
+    }
+
+    // V is all ones -> output is exactly 1.0 everywhere
+    for (size_t i = 0; i < seq_len; ++i) {
+        for (size_t j = 0; j < d_model; ++j) {
+            EXPECT_NEAR(result.output.at({i, j}), 1.0f, 1e-6f);
+        }
     }
 }
 
@@ -107,8 +123,20 @@ TEST(SparseAttention, SparsityRatio)
 
     auto result = dynamic_sparse_attention(Q, K, V, 100.0f);  // Very high threshold
 
-    // With very high threshold, should skip most keys
-    EXPECT_GE(result.sparsity_ratio, 0.0f);
+    // With a threshold above every possible score, every query falls back to
+    // dense attention: all causal keys stay active and sparsity is exactly 0.
+    ASSERT_EQ(result.active_keys.size(), seq_len);
+    for (size_t i = 0; i < seq_len; ++i) {
+        EXPECT_EQ(result.active_keys[i].size(), i + 1);
+    }
+    EXPECT_FLOAT_EQ(result.sparsity_ratio, 0.0f);
+
+    // V is all ones, so every output element is a convex combination of 1.0
+    for (size_t i = 0; i < seq_len; ++i) {
+        for (size_t j = 0; j < d_model; ++j) {
+            EXPECT_NEAR(result.output.at({i, j}), 1.0f, 1e-6f);
+        }
+    }
 }
 
 TEST(SparsityMask, CausalBlockMask)

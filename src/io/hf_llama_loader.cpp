@@ -452,6 +452,18 @@ void memprof(const char *tag)
 #endif
 }
 
+// True when the model was constructed with deferred (packed-only) params —
+// its big projection tensors are empty and can only be filled by packed
+// QuantWeights, never by dense FP32 copies.
+bool model_params_deferred(const model::LLaMAModel *model)
+{
+    if (model == nullptr || model->layers().empty()) {
+        return false;
+    }
+    const auto &l0 = model->layers().front();
+    return l0->q_proj != nullptr && l0->q_proj->data.size() == 0;
+}
+
 }  // namespace
 
 // GGUF loader: dequantise all tensors and map them into the LLaMAModel using
@@ -496,19 +508,18 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
     const size_t head_dim = hidden / cfg.num_attention_heads;
     const size_t kv_dim = cfg.num_key_value_heads * head_dim;
 
-    // SERIUS_GGUF_PACKED_ONLY=1: GGUF weights stay packed; dense FP32
-    // projection copies are skipped at load and released after quant
-    // setup. See the release block near the end of this function.
-    static const bool packed_only = [] {
-#if defined(_MSC_VER)
-        char buf[8];
-        size_t len = 0;
-        return getenv_s(&len, buf, sizeof(buf), "SERIUS_GGUF_PACKED_ONLY") == 0 && len > 0 && buf[0] == '1';
-#else
-        const char *e = std::getenv("SERIUS_GGUF_PACKED_ONLY");
-        return e != nullptr && e[0] == '1';
-#endif
-    }();
+    // Packed-only GGUF weights: env override or automatic RAM-based decision
+    // (io::gguf_packed_only_for — must agree with load_all_tensors above).
+    // Dense FP32 projection copies are skipped at load and released after
+    // quant setup. See the release block near the end of this function.
+    const bool packed_only = io::gguf_packed_only_for(gguf_path);
+    if (!packed_only && model_params_deferred(model)) {
+        // Deferred params only accept packed weights; a dense load would
+        // write into empty tensors. Only reachable with mixed GGUF dirs.
+        std::cerr << "[Loader] GGUF: deferred packed-only params cannot accept dense weights from "
+                  << gguf_path << "\n";
+        return false;
+    }
 
     // Pipeline parallelism: this rank owns global layers
     // [pp_start, pp_start + local layer count).
@@ -595,7 +606,9 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         require_tensor(pfx + "attn_q.weight", block->q_proj->data.data(), hidden, hidden, true);
         require_tensor(pfx + "attn_k.weight", block->k_proj->data.data(), kv_dim, hidden, true);
         // GGUF permutes Q/K head_dim pairs for RoPE (llama arch only); restore HF ordering.
-        if (rope_perm) {
+        // Packed-only loads keep the FP32 buffers empty — the permutation is
+        // applied to the packed rows in take_quant() instead.
+        if (rope_perm && block->q_proj->data.size() > 0) {
             unpermute_gguf_rope_heads(block->q_proj->data.data(), hidden, hidden, head_dim);
             unpermute_gguf_rope_heads(block->k_proj->data.data(), hidden, kv_dim, head_dim);
         }
@@ -692,6 +705,52 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         block->gate_w = take_quant(p + "ffn_gate.weight", false, hidden, inter_size);
         block->up_w = take_quant(p + "ffn_up.weight", false, hidden, inter_size);
         block->down_w = take_quant(p + "ffn_down.weight", false, inter_size, hidden);
+
+        // SERIUS_REQUANT=q41|q40: requantize Q8_0 layer weights to a lower
+        // bitwidth at load. Decode is DRAM-bound (~8.4 GB/s streaming), so
+        // ~33-47% fewer weight bytes buys proportional tok/s at a quality
+        // cost. Applied before fusion so qkv_w/gate_up_w stay uniform-type.
+        static const int requant_mode = [] {
+            const char *e = nullptr;
+#if defined(_MSC_VER)
+            static char buf[8];
+            size_t len = 0;
+            if (getenv_s(&len, buf, sizeof(buf), "SERIUS_REQUANT") == 0) {
+                e = buf;
+            }
+#else
+            e = std::getenv("SERIUS_REQUANT");
+#endif
+            if (e == nullptr) {
+                return 0;
+            }
+            if (std::strcmp(e, "q41") == 0) {
+                return 41;
+            }
+            if (std::strcmp(e, "q40") == 0) {
+                return 40;
+            }
+            return 0;
+        }();
+        if (requant_mode != 0) {
+            auto requant_q8 = [&](quant::QuantWeight &w) {
+                if (w.type != quant::QuantType::Q8_0 || !io::quant_weight_dequantizable(w)) {
+                    return;
+                }
+                quant::QuantWeight r = (requant_mode == 41) ? io::quant_weight_q80_to_q41(w)
+                                                            : io::quant_weight_q80_to_q40(w);
+                if (r.valid()) {
+                    w = std::move(r);
+                }
+            };
+            requant_q8(block->q_w);
+            requant_q8(block->k_w);
+            requant_q8(block->v_w);
+            requant_q8(block->o_w);
+            requant_q8(block->gate_w);
+            requant_q8(block->up_w);
+            requant_q8(block->down_w);
+        }
 
         // Fuse row-compatible quantized weights into single GEMV calls.
         auto fuse_rows = [](const quant::QuantWeight &a, const quant::QuantWeight &b,
@@ -877,6 +936,10 @@ bool load_llama_weights_from_dir(const std::string &dir_path, model::LLaMAModel 
 
         // --- Priority 2: fallback to safetensors shards ---
         if (!any_file_loaded) {
+            if (model_params_deferred(model)) {
+                std::cerr << "[Loader] Deferred packed-only params cannot be filled from safetensors\n";
+                return false;
+            }
             for (const auto &entry : fs::directory_iterator(dir_path)) {
                 if (!entry.is_regular_file()) {
                     continue;

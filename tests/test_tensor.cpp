@@ -232,6 +232,11 @@ TEST(TensorTest, OnesAndRand)
     }
 
     t.rand();
+    // rand() draws from uniform_real_distribution<float>(0, 1)
+    for (size_t i = 0; i < t.size(); ++i) {
+        EXPECT_GE(t[i], 0.0f);
+        EXPECT_LE(t[i], 1.0f);
+    }
     // At least some diversity
     bool all_same = true;
     float first = t[0];

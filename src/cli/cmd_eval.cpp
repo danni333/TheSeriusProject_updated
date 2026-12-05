@@ -1,5 +1,6 @@
 #include "cli/cmd_eval.h"
 
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -24,6 +25,7 @@ int cmd_eval(int argc, char **argv)
     parser.add_flag({"context", "c", "Context tokens per forward pass", true, "512"});
     parser.add_flag({"max-tokens", "n", "Max scored tokens (0 = all)", true, "0"});
     parser.add_flag({"gpu", "g", "GPU backend (auto/cpu/cuda)", true, "auto"});
+    parser.add_flag({"requant", "", "Requantize Q8_0 layer weights at load: q41|q40", true, ""});
 
     if (!parser.parse(argc, argv)) {
         std::cerr << "Error: " << parser.error() << "\n";
@@ -48,6 +50,15 @@ int cmd_eval(int argc, char **argv)
         std::cerr << "Error: provide exactly one of --file or --text.\n";
         parser.print_help();
         return 1;
+    }
+
+    // --requant maps onto the SERIUS_REQUANT env read by the GGUF loader.
+    if (const std::string rq = parser.get("requant"); !rq.empty()) {
+#if defined(_MSC_VER)
+        _putenv_s("SERIUS_REQUANT", rq.c_str());
+#else
+        setenv("SERIUS_REQUANT", rq.c_str(), 1);
+#endif
     }
 
     auto loaded = load_llama_cli_model(parser.get("model"), parser.get("gpu", "auto"), parser.get("quant"));

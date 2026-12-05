@@ -27,8 +27,9 @@ struct LlamaCliModel
 /// Handles hf://repo_id resolution, tokenizer.json / GGUF tokenizer loading,
 /// config.json or GGUF-metadata config, safetensors-dir or GGUF weights, and
 /// GPU offload decision (--gpu auto/cpu/cuda).
-/// `gpu_layers` > 0 requests partial offload of that many leading layers
-/// (--gpu-layers N); <= 0 keeps the auto/cpu/cuda decision.
+/// `gpu_layers` < 0 ("auto", the default) falls back to the largest
+/// VRAM-fitting partial prefix when the full model doesn't fit; 0 disables
+/// partial offload; > 0 forces that many leading layers (--gpu-layers N).
 /// Returns nullptr on failure (reason printed to stderr).
 std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_path, const std::string &gpu_mode,
                                                     const std::string &quant_tag = "", int gpu_layers = -1);

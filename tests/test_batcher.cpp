@@ -44,6 +44,12 @@ TEST(ContinuousBatcher, SlotFillAndParallel)
     b.iteration(forward);
     EXPECT_EQ(b.active_slots(), 2u);
     EXPECT_EQ(b.pending(), 0u);
+
+    // Each slot's callback must have received exactly one token, not done
+    ASSERT_EQ(seen_a.size(), 1u);
+    ASSERT_EQ(seen_b.size(), 1u);
+    EXPECT_EQ(seen_a[0], "2");  // seq len 2 -> token 2 % 10
+    EXPECT_EQ(seen_b[0], "2");
 }
 
 TEST(ContinuousBatcher, SlotReuseAfterEOS)
@@ -80,16 +86,21 @@ TEST(ContinuousBatcher, PerSlotTokens)
 
     std::vector<int> tokens_a;
     std::vector<int> tokens_b;
-    b.enqueue(1, {1}, [&](std::string t, bool) { tokens_a.push_back(std::stoi(t)); });
-    b.enqueue(2, {2}, [&](std::string t, bool) { tokens_b.push_back(std::stoi(t)); });
+    // Different prompt lengths -> different token streams, proving tokens
+    // are routed to the correct slot (no cross-talk).
+    b.enqueue(1, {9, 9}, [&](std::string t, bool) { tokens_a.push_back(std::stoi(t)); });
+    b.enqueue(2, {7}, [&](std::string t, bool) { tokens_b.push_back(std::stoi(t)); });
 
     b.iteration(next_token_mock);
     b.iteration(next_token_mock);
     b.iteration(next_token_mock);
 
-    // Each slot received its own tokens
-    EXPECT_GT(tokens_a.size(), 0u);
-    EXPECT_GT(tokens_b.size(), 0u);
+    // Mock emits seq.size() % 10 measured before append:
+    // slot A len 2,3,4 -> {2,3,4}; slot B len 1,2,3 -> {1,2,3}
+    ASSERT_EQ(tokens_a.size(), 3u);
+    ASSERT_EQ(tokens_b.size(), 3u);
+    EXPECT_EQ(tokens_a, (std::vector<int>{2, 3, 4}));
+    EXPECT_EQ(tokens_b, (std::vector<int>{1, 2, 3}));
 }
 
 TEST(ContinuousBatcher, PendingQueue)

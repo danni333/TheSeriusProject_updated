@@ -277,6 +277,12 @@ class Tensor
 
     /// Compute linear offset from multi-dimensional indices
     size_t compute_offset(const std::vector<size_t> &indices) const;
+
+    /// Number of elements the underlying buffer must hold to represent this
+    /// tensor's strided layout: max linear offset + 1. Equals size() for
+    /// contiguous tensors; larger for views whose strides span a bigger
+    /// parent buffer (e.g. column slices).
+    size_t storage_extent() const;
 };
 
 }  // namespace core

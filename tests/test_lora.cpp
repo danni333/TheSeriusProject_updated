@@ -34,7 +34,9 @@ TEST_F(LoRATest, InitBZeroMeansNoChange)
     // B is initialized to zero, so initially LoRA delta = 0
     // Output should equal base W*x
     autograd::Node W(Tensor({4, 3}));  // d_out=4, d_in=3
-    W.data.fill(1.0f);
+    // Non-uniform weights: a bug that reads the transpose view at wrong
+    // offsets must change the result (uniform data would mask it).
+    for (size_t i = 0; i < W.data.size(); ++i) W.data.data()[i] = 0.25f * static_cast<float>(i + 1);
 
     LoRALinear lora(W, 2);  // rank=2
 
@@ -49,6 +51,12 @@ TEST_F(LoRATest, InitBZeroMeansNoChange)
 
     Tensor base_out = blas::matmul(x, W.data.transpose());
     Tensor lora_out = lora.forward(x);
+
+    // Hand-computed: x = [1,1,1] -> base(0,i) = sum_j W(i,j), W row-major (4,3)
+    for (size_t i = 0; i < 4; ++i) {
+        float expected = W.data.data()[i * 3] + W.data.data()[i * 3 + 1] + W.data.data()[i * 3 + 2];
+        EXPECT_FLOAT_EQ(base_out.data()[i], expected) << "base matmul wrong at " << i;
+    }
 
     ASSERT_EQ(base_out.shape(), lora_out.shape());
     for (size_t i = 0; i < base_out.size(); i++) {
@@ -72,15 +80,22 @@ TEST_F(LoRATest, LoRAChangesOutput)
     Tensor base_out = blas::matmul(x, W.data.transpose());
     Tensor lora_out = lora.forward(x);
 
-    // Should be different from base
-    bool different = false;
-    for (size_t i = 0; i < base_out.size(); i++) {
-        if (std::abs(base_out.data()[i] - lora_out.data()[i]) > 1e-6f) {
-            different = true;
-            break;
-        }
+    // Hand-computed expected value:
+    //   base = x·W^T = 3.0 everywhere (x=ones(3), W=ones(4,3))
+    //   xa[r] = sum_j A[r][j]  (x=ones)
+    //   delta = scaling * (xa·B^T) = 1.0 * 0.5 * (xa[0]+xa[1])  (B=0.5, alpha=rank=2)
+    float xa0 = 0.0f, xa1 = 0.0f;
+    for (size_t j = 0; j < 3; ++j) {
+        xa0 += lora.A().data.data()[j];        // A is (rank=2, d_in=3), row-major
+        xa1 += lora.A().data.data()[3 + j];
     }
-    EXPECT_TRUE(different) << "LoRA with non-zero B should change output";
+    const float expected = 3.0f + lora.scaling() * 0.5f * (xa0 + xa1);
+
+    for (size_t i = 0; i < lora_out.size(); i++) {
+        EXPECT_NEAR(lora_out.data()[i], expected, 1e-4f)
+            << "LoRA output wrong at " << i << ": got " << lora_out.data()[i]
+            << " expected " << expected;
+    }
 }
 
 TEST_F(LoRATest, MergeAndUnmerge)
@@ -121,6 +136,17 @@ TEST_F(LoRATest, MergeAndUnmerge)
         }
     }
     EXPECT_TRUE(w_changed);
+
+    // Exact merged weights: W(i,j) = 1 + scaling * sum_r B(i,r)*A(r,j)
+    // B = 0.5 everywhere, scaling = 1 -> W(i,j) = 1 + 0.5*(A[0][j]+A[1][j])
+    for (size_t i = 0; i < 4; ++i) {
+        for (size_t j = 0; j < 3; ++j) {
+            const float expected_w =
+                1.0f + lora.scaling() * 0.5f * (lora.A().data.data()[j] + lora.A().data.data()[3 + j]);
+            EXPECT_NEAR(W.data.data()[i * 3 + j], expected_w, 1e-5f)
+                << "merged W wrong at (" << i << "," << j << ")";
+        }
+    }
 
     // Unmerge
     lora.unmerge();

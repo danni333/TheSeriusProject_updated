@@ -31,9 +31,16 @@ TEST(ShardingTest, WriteAndReadMultiShardIndex)
     tensors.emplace_back("layer1.weight", weight_a);
     tensors.emplace_back("layer2.weight", weight_b);
 
-    ASSERT_TRUE(serius::io::write_sharded_safetensors(root.string(), "model", tensors, 64));
+    // Each tensor is 24 bytes; a 30-byte shard limit forces them into
+    // separate shards (with 64 both would fit in one file and the
+    // multi-shard path would never run).
+    ASSERT_TRUE(serius::io::write_sharded_safetensors(root.string(), "model", tensors, 30));
     const auto index_path = root / "model.safetensors.index.json";
     ASSERT_TRUE(fs::exists(index_path));
+
+    // Two distinct shard files must exist on disk.
+    ASSERT_TRUE(fs::exists(root / "model.1.safetensors"));
+    ASSERT_TRUE(fs::exists(root / "model.2.safetensors"));
 
     std::map<std::string, serius::core::Tensor> loaded;
     ASSERT_TRUE(serius::io::load_sharded_safetensors(index_path.string(), &loaded));

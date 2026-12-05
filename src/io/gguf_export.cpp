@@ -31,10 +31,12 @@ struct ExportEntry
     core::Tensor tensor;  // FP32, data already in [out][in] order
 };
 
-/// Inverse of the GGUF RoPE head-dim interleave, applied to [out][in] data:
-/// within each head, output row s is taken from GGUF row src(s). Works on a
-/// per-head temporary block so the permutation cannot corrupt rows already
-/// written.
+/// Undo the GGUF RoPE head-dim interleave (llama.cpp convention, same as
+/// hf_llama_loader::unpermute_gguf_rope_heads): within each head,
+/// HF row s is taken from GGUF row src(s) = 2s (s < half) or
+/// 2(s-half)+1 (s >= half) — GGUF[2j] = HF[j], GGUF[2j+1] = HF[j+half].
+/// Works on a per-head temporary block so the permutation cannot corrupt
+/// rows already written.
 void unpermute_qk_rows(float *data, size_t out_dim, size_t in_dim, size_t head_dim)
 {
     if (head_dim < 2 || (head_dim % 2) != 0 || out_dim % head_dim != 0) {
@@ -47,7 +49,7 @@ void unpermute_qk_rows(float *data, size_t out_dim, size_t in_dim, size_t head_d
         float *base = data + h * head_dim * in_dim;
         std::memcpy(block.data(), base, block.size() * sizeof(float));
         for (size_t s = 0; s < head_dim; ++s) {
-            const size_t src_local = ((s & 1) == 0) ? (s / 2) : ((s - 1) / 2 + half);
+            const size_t src_local = (s < half) ? (2 * s) : (2 * (s - half) + 1);
             std::memcpy(base + s * in_dim, block.data() + src_local * in_dim, in_dim * sizeof(float));
         }
     }

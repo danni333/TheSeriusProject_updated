@@ -9,6 +9,7 @@
 #include "cli/cmd_import.h"
 #include "cli/cmd_inspect.h"
 #include "cli/cmd_mcp.h"
+#include "cli/cmd_rag.h"
 #include "cli/cmd_serve.h"
 #include "cli/cmd_stress.h"
 #include "cli/cmd_think.h"
@@ -48,6 +49,9 @@ int main_cli(int argc, char **argv)
 #endif
 #ifdef SERIUS_EXPERIMENTAL_REASONING
     cli.register_command({"think", "Chain-of-thought reasoning (hidden thinking buffer)", cmd_think});
+#endif
+#ifdef SERIUS_EXPERIMENTAL_RAG
+    cli.register_command({"rag", "Manage the local RAG index (index/query/list/remove)", cmd_rag});
 #endif
     cli.register_command({"stress", "Run stress tests on the server", cmd_stress});
     cli.register_command({"mcp-serve", "Serve MCP tools over stdio or HTTP", cmd_mcp_serve});

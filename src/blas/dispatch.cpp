@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -203,6 +204,50 @@ void configure_omp_threads()
 
 // --- Main Dispatcher ---
 
+// The GEMM/GEMV kernels assume a unit inner stride: they index
+// A[i*lda+k], B[k*ldb+j], C[i*ldc+j]. Operands with any other layout
+// (transpose/permute/slice/broadcast views) must be gathered into
+// contiguous temporaries first. shared_ptr storage keeps the temporaries
+// alive until enqueued CPU-stream work has run.
+static void make_contiguous_operands(const Tensor &A, const Tensor &B, Tensor &C, std::shared_ptr<Tensor> &a_tmp,
+                                     std::shared_ptr<Tensor> &b_tmp, std::shared_ptr<Tensor> &c_tmp, const Tensor *&a,
+                                     const Tensor *&b, Tensor *&c)
+{
+    a = &A;
+    b = &B;
+    c = &C;
+    if (!A.is_contiguous()) {
+        a_tmp = std::make_shared<Tensor>(A.contiguous());
+        a = a_tmp.get();
+    }
+    if (!B.is_contiguous()) {
+        b_tmp = std::make_shared<Tensor>(B.contiguous());
+        b = b_tmp.get();
+    }
+    if (!C.is_contiguous()) {
+        c_tmp = std::make_shared<Tensor>(C.contiguous());
+        c = c_tmp.get();
+    }
+}
+
+// Write a contiguous result back into a strided destination tensor.
+// Used when an output operand (e.g. a transpose view) could not be
+// written directly by the kernels.
+static void scatter_strided_back(const Tensor &src, Tensor &dst)
+{
+    dst.syncToHost();
+    const size_t ndim = dst.ndim();
+    std::vector<size_t> idx(ndim, 0);
+    for (size_t i = 0; i < src.size(); ++i) {
+        dst.set_item(idx, src.item(i));
+        for (int d = static_cast<int>(ndim) - 1; d >= 0; --d) {
+            if (++idx[d] < dst.shape()[d]) break;
+            idx[d] = 0;
+        }
+    }
+    dst.mark_dirty(Tensor::DataLocation::CPU);
+}
+
 // Helper for CPU matmul dispatch
 static void dispatch_cpu_matmul(const Tensor &A, const Tensor &B, Tensor &C)
 {
@@ -269,47 +314,69 @@ void matmul(const Tensor &A, const Tensor &B, Tensor &C, void *stream)
         throw std::invalid_argument("Output tensor C has incorrect shape");
     }
 
+    std::shared_ptr<Tensor> a_tmp, b_tmp, c_tmp;
+    const Tensor *a = nullptr;
+    const Tensor *b = nullptr;
+    Tensor *c = nullptr;
+    make_contiguous_operands(A, B, C, a_tmp, b_tmp, c_tmp, a, b, c);
+
 #ifdef SERIUS_USE_CUDA
     hal::IBackend *backend = hal::get_backend(hal::DeviceType::CUDA);
     bool any_on_gpu =
-        (A.is_gpu_dirty() || B.is_gpu_dirty() || C.is_gpu_dirty() || A.location() == Tensor::DataLocation::GPU);
-    size_t problem_size = A.shape()[0] * B.shape()[1] * A.shape()[1];
+        (a->is_gpu_dirty() || b->is_gpu_dirty() || c->is_gpu_dirty() || a->location() == Tensor::DataLocation::GPU);
+    size_t problem_size = a->shape()[0] * b->shape()[1] * a->shape()[1];
+
+    // A CPU stream must never reach the CUDA path as a cudaStream_t, and a
+    // strided C cannot be written back while a CUDA stream is in flight —
+    // both cases fall through to the CPU path below.
+    bool cuda_stream_async = (stream != nullptr && !hal::is_cpu_stream(stream));
 
     // Non-Float32 dtypes have no CPU kernel: always prefer CUDA when the
     // backend is available (same rule as matvec/batched_matmul below).
-    if (backend && backend->is_available() &&
-        (problem_size > 1000000 || any_on_gpu || A.dtype() != hal::DType::Float32)) {
-        A.syncToDevice();
-        B.syncToDevice();
-        C.syncToDevice();
+    if (backend && backend->is_available() && !(c_tmp && cuda_stream_async) &&
+        (problem_size > 1000000 || any_on_gpu || a->dtype() != hal::DType::Float32)) {
+        a->syncToDevice();
+        b->syncToDevice();
+        c->syncToDevice();
 
-        // A CPU stream must never reach the CUDA path as a cudaStream_t.
         void *cuda_stream = hal::is_cpu_stream(stream) ? nullptr : stream;
-        matmul_cuda(A.raw_data_gpu(), B.raw_data_gpu(), C.raw_data_gpu(), A.shape()[0], B.shape()[1], A.shape()[1],
-                    A.strides()[0], B.strides()[0], C.strides()[0], A.dtype(), cuda_stream);
-        C.mark_dirty(Tensor::DataLocation::GPU);
+        matmul_cuda(a->raw_data_gpu(), b->raw_data_gpu(), c->raw_data_gpu(), a->shape()[0], b->shape()[1],
+                    a->shape()[1], a->strides()[0], b->strides()[0], c->strides()[0], a->dtype(), cuda_stream);
+        c->mark_dirty(Tensor::DataLocation::GPU);
+        if (c_tmp) {
+            // Default-stream CUDA work is ordered before the D2H copies in
+            // scatter_strided_back; only reachable when no async stream was
+            // requested (guarded above).
+            scatter_strided_back(*c, C);
+        }
         return;
     }
 
     // Fallback to CPU: ensure host data is current
-    A.syncToHost();
-    B.syncToHost();
-    C.syncToHost();
+    a->syncToHost();
+    b->syncToHost();
+    c->syncToHost();
 #endif
+
+    auto run_cpu = [a, b, c, c_tmp, &C]() {
+        dispatch_cpu_matmul(*a, *b, *c);
+        c->mark_dirty(Tensor::DataLocation::CPU);
+        if (c_tmp) {
+            scatter_strided_back(*c, C);
+        }
+    };
 
     if (stream != nullptr && hal::is_cpu_stream(stream)) {
         // Enqueue the whole GEMM on the CPU stream; caller must sync_stream
         // before reading C and keep A/B/C alive until then (same contract
-        // as CUDA async kernels, which also capture raw pointers).
-        hal::cpu_stream_enqueue(stream, [&A, &B, &C] {
-            dispatch_cpu_matmul(A, B, C);
-            C.mark_dirty(Tensor::DataLocation::CPU);
-        });
+        // as CUDA async kernels, which also capture raw pointers). The
+        // shared_ptr temporaries are captured so strided operands stay
+        // alive until the enqueued work runs.
+        hal::cpu_stream_enqueue(stream, run_cpu);
         return;
     }
 
-    dispatch_cpu_matmul(A, B, C);
-    C.mark_dirty(Tensor::DataLocation::CPU);
+    run_cpu();
 }
 
 void matvec(const Tensor &mat_a, const Tensor &vec_x, Tensor &vec_y)
@@ -329,39 +396,51 @@ void matvec(const Tensor &mat_a, const Tensor &vec_x, Tensor &vec_y)
         throw std::invalid_argument("matvec output tensor y must have shape [M]");
     }
 
-    size_t lda = mat_a.strides()[0];
-    size_t ldx = vec_x.strides()[0];
-    size_t ldy = vec_y.strides()[0];
+    std::shared_ptr<Tensor> a_tmp, x_tmp, y_tmp;
+    const Tensor *a = nullptr;
+    const Tensor *x = nullptr;
+    Tensor *y = nullptr;
+    make_contiguous_operands(mat_a, vec_x, vec_y, a_tmp, x_tmp, y_tmp, a, x, y);
+
+    size_t lda = a->strides()[0];
+    size_t ldx = x->strides()[0];
+    size_t ldy = y->strides()[0];
 
 #ifdef SERIUS_USE_CUDA
     hal::IBackend *gpu_backend = hal::get_gpu_backend();
-    bool any_on_gpu = (mat_a.is_gpu_dirty() || vec_x.is_gpu_dirty() || vec_y.is_gpu_dirty());
+    bool any_on_gpu = (a->is_gpu_dirty() || x->is_gpu_dirty() || y->is_gpu_dirty());
     if (gpu_backend && gpu_backend->is_available() &&
-        (rows_m * inner_k > 1000000 || mat_a.dtype() != hal::DType::Float32 || any_on_gpu)) {
-        mat_a.syncToDevice();
-        vec_x.syncToDevice();
-        vec_y.syncToDevice();
+        (rows_m * inner_k > 1000000 || a->dtype() != hal::DType::Float32 || any_on_gpu)) {
+        a->syncToDevice();
+        x->syncToDevice();
+        y->syncToDevice();
 
-        matmul_cuda(mat_a.raw_data_gpu(), vec_x.raw_data_gpu(), vec_y.raw_data_gpu(), rows_m, 1, inner_k, lda, 1, 1,
-                    mat_a.dtype());
+        // y may be a strided temporary (y_tmp): matmul_cuda has no stream
+        // argument here, so its default-stream work is ordered before the
+        // host copies in scatter_strided_back.
+        matmul_cuda(a->raw_data_gpu(), x->raw_data_gpu(), y->raw_data_gpu(), rows_m, 1, inner_k, lda, 1, 1,
+                    a->dtype());
 
-        vec_y.mark_dirty(Tensor::DataLocation::GPU);
+        y->mark_dirty(Tensor::DataLocation::GPU);
+        if (y_tmp) {
+            scatter_strided_back(*y, vec_y);
+        }
         return;
     }
 
     // Fallback to CPU: ensure host data is current
-    mat_a.syncToHost();
-    vec_x.syncToHost();
-    vec_y.syncToHost();
+    a->syncToHost();
+    x->syncToHost();
+    y->syncToHost();
 #endif
 
-    if (mat_a.dtype() != hal::DType::Float32) {
+    if (a->dtype() != hal::DType::Float32) {
         throw std::runtime_error("BLAS::matvec CPU path only supports Float32");
     }
 
-    const float *a_ptr = mat_a.data();
-    const float *x_ptr = vec_x.data();
-    float *y_ptr = vec_y.data();
+    const float *a_ptr = a->data();
+    const float *x_ptr = x->data();
+    float *y_ptr = y->data();
 
     auto info = get_cpu_info();
 
@@ -371,6 +450,11 @@ void matvec(const Tensor &mat_a, const Tensor &vec_x, Tensor &vec_y)
         matmul_avx2(a_ptr, x_ptr, y_ptr, rows_m, cols_n, inner_k, lda, ldx, ldy);
     } else {
         matmul_scalar(a_ptr, x_ptr, y_ptr, rows_m, cols_n, inner_k, lda, ldx, ldy);
+    }
+
+    y->mark_dirty(Tensor::DataLocation::CPU);
+    if (y_tmp) {
+        scatter_strided_back(*y, vec_y);
     }
 }
 
@@ -397,19 +481,16 @@ void batched_matmul(const Tensor &mat_a, const Tensor &mat_b, Tensor &mat_c, voi
         throw std::invalid_argument("batched_matmul output tensor C shape mismatch");
     }
 
-    size_t lda = mat_a.strides()[1];
-    size_t ldb = (mat_b.ndim() == 3) ? mat_b.strides()[1] : mat_b.strides()[0];
-    size_t ldc = mat_c.strides()[1];
-
-    auto info = get_cpu_info();
-
 #ifdef SERIUS_USE_CUDA
     size_t total_flops = 2 * batch_size * rows_m * cols_n * inner_k;
     hal::IBackend *backend = hal::get_backend(hal::DeviceType::CUDA);
 
     bool any_on_gpu = (mat_a.is_gpu_dirty() || mat_b.is_gpu_dirty() || mat_c.is_gpu_dirty());
 
-    if (backend && backend->is_available() &&
+    // The CUDA kernel also assumes a unit inner stride on every operand;
+    // non-contiguous C has no scatter-back on this path, so it falls
+    // through to the CPU implementation below.
+    if (backend && backend->is_available() && mat_c.is_contiguous() &&
         (total_flops > 1000000 || mat_a.dtype() != hal::DType::Float32 || any_on_gpu)) {
         // CUDA kernels for matmul currently assume row-major layout with inner stride 1.
         // We ensure contiguity here. NOTE: `cond ? mat_a : mat_a.contiguous()`
@@ -460,13 +541,25 @@ void batched_matmul(const Tensor &mat_a, const Tensor &mat_b, Tensor &mat_c, voi
         throw std::runtime_error("BLAS::batched_matmul CPU path only supports Float32");
     }
 
-    auto run_cpu = [&mat_a, &mat_b, &mat_c, batch_size, rows_m, cols_n, inner_k, lda, ldb, ldc, info]() {
+    // CPU kernels assume a unit inner stride within each matrix.
+    std::shared_ptr<Tensor> a_tmp, b_tmp, c_tmp;
+    const Tensor *a = nullptr;
+    const Tensor *b = nullptr;
+    Tensor *c = nullptr;
+    make_contiguous_operands(mat_a, mat_b, mat_c, a_tmp, b_tmp, c_tmp, a, b, c);
+
+    const size_t lda = a->strides()[1];
+    const size_t ldb = (b->ndim() == 3) ? b->strides()[1] : b->strides()[0];
+    const size_t ldc = c->strides()[1];
+    auto info = get_cpu_info();
+
+    auto run_cpu = [a, b, c, c_tmp, &mat_c, batch_size, rows_m, cols_n, inner_k, lda, ldb, ldc, info]() {
 #pragma omp parallel for
-        for (int64_t b = 0; b < static_cast<int64_t>(batch_size); ++b) {
-            size_t batch_idx = static_cast<size_t>(b);
-            const float *a_ptr = mat_a.data() + (batch_idx * mat_a.strides()[0]);
-            const float *b_ptr = (mat_b.ndim() == 3) ? (mat_b.data() + (batch_idx * mat_b.strides()[0])) : mat_b.data();
-            float *c_ptr = mat_c.data() + (batch_idx * mat_c.strides()[0]);
+        for (int64_t bi = 0; bi < static_cast<int64_t>(batch_size); ++bi) {
+            size_t batch_idx = static_cast<size_t>(bi);
+            const float *a_ptr = a->data() + (batch_idx * a->strides()[0]);
+            const float *b_ptr = (b->ndim() == 3) ? (b->data() + (batch_idx * b->strides()[0])) : b->data();
+            float *c_ptr = c->data() + (batch_idx * c->strides()[0]);
 
             size_t problem_size = rows_m * cols_n * inner_k;
 
@@ -488,7 +581,10 @@ void batched_matmul(const Tensor &mat_a, const Tensor &mat_b, Tensor &mat_c, voi
                 }
             }
         }
-        mat_c.mark_dirty(Tensor::DataLocation::CPU);
+        c->mark_dirty(Tensor::DataLocation::CPU);
+        if (c_tmp) {
+            scatter_strided_back(*c, mat_c);
+        }
     };
 
     if (stream != nullptr && hal::is_cpu_stream(stream)) {

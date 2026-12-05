@@ -408,6 +408,101 @@ size_t common_prefix_len(const std::vector<TokenId> &a, const std::vector<TokenI
     return i;
 }
 
+bool parse_response_format(const nlohmann::json &body, ResponseFormat &out, std::string &err)
+{
+    const auto it = body.find("response_format");
+    if (it == body.end() || it->is_null()) {
+        return true;
+    }
+    if (!it->is_object()) {
+        err = "response_format must be an object";
+        return false;
+    }
+    const std::string type = it->value("type", "");
+    if (type.empty() || type == "text") {
+        return true;
+    }
+    if (type == "json_object") {
+        out.kind = ResponseFormat::Kind::JsonObject;
+        out.hint = "Respond with a valid JSON object only. No markdown fences, no explanations.";
+        return true;
+    }
+    if (type == "json_schema") {
+        const auto js = it->find("json_schema");
+        if (js == it->end() || !js->is_object()) {
+            err = "response_format.json_schema is required for type json_schema";
+            return false;
+        }
+        out.kind = ResponseFormat::Kind::JsonSchema;
+        out.hint = "Respond with a JSON value conforming to this JSON Schema: " + js->dump() +
+                   ". Output only the JSON — no markdown fences, no explanations.";
+        return true;
+    }
+    err = "unsupported response_format type: " + type;
+    return false;
+}
+
+std::string prompt_with_response_format(const nlohmann::json &body, bool chatml, const ResponseFormat &rf)
+{
+    if (rf.kind == ResponseFormat::Kind::None) {
+        return build_chat_prompt(body, chatml);
+    }
+    const auto messages = body.find("messages");
+    if (chatml && messages != body.end() && messages->is_array() && !messages->empty()) {
+        // Inject the JSON instruction as a leading system turn so it shapes
+        // the whole transcript instead of trailing the open assistant turn.
+        nlohmann::json eff = body;
+        eff["messages"] = *messages;
+        eff["messages"].insert(eff["messages"].begin(),
+                               nlohmann::json::object({{"role", "system"}, {"content", rf.hint}}));
+        return build_chat_prompt(eff, chatml);
+    }
+    return build_chat_prompt(body, chatml) + "\n" + rf.hint;
+}
+
+bool json_output_valid(const std::string &text, bool require_object)
+{
+    std::string t = text;
+    // Strip a leading/trailing markdown fence (```json ... ```) — small
+    // models emit it even when told not to.
+    const auto first = t.find_first_not_of(" \t\n\r");
+    if (first == std::string::npos) {
+        return false;
+    }
+    t = t.substr(first);
+    if (t.rfind("```", 0) == 0) {
+        const auto nl = t.find('\n');
+        if (nl != std::string::npos) {
+            t = t.substr(nl + 1);
+        }
+        const auto close = t.rfind("```");
+        if (close != std::string::npos) {
+            t = t.substr(0, close);
+        }
+    }
+    const auto last = t.find_last_not_of(" \t\n\r");
+    if (last == std::string::npos) {
+        return false;
+    }
+    t = t.substr(0, last + 1);
+    try {
+        const nlohmann::json j = nlohmann::json::parse(t);
+        return !require_object || j.is_object();
+    }
+    catch (const nlohmann::json::exception &) {
+        return false;
+    }
+}
+
+std::string json_retry_suffix(bool chatml)
+{
+    if (chatml) {
+        return "<|im_end|>\n<|im_start|>user\nYour previous response was not valid JSON. "
+               "Respond with valid JSON only.<|im_end|>\n<|im_start|>assistant\n";
+    }
+    return "\n\nYour previous response was not valid JSON. Respond with valid JSON only:";
+}
+
 /// Truncate every layer's KV cache to `len` entries. Entries beyond `len`
 /// are simply ignored — attention only reads [0, current_len).
 void truncate_kv_cache(infer::KVCache &cache, size_t len)
@@ -618,6 +713,125 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
     return res;
 }
 
+ChatSseFormatter::ChatSseFormatter(std::string req_id, std::string model_name, std::vector<std::string> stop,
+                                   bool include_usage, bool want_logprobs)
+    : req_id_(std::move(req_id)),
+      model_name_(std::move(model_name)),
+      stop_(std::move(stop)),
+      include_usage_(include_usage),
+      want_logprobs_(want_logprobs)
+{
+    created_ = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    for (const auto &s : stop_) {
+        holdback_ = std::max(holdback_, s.size());
+    }
+}
+
+std::string ChatSseFormatter::intro() const
+{
+    nlohmann::json j = {
+        {"id", req_id_},
+        {"object", "chat.completion.chunk"},
+        {"created", created_},
+        {"model", model_name_},
+        {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}};
+    return "data: " + j.dump() + "\n\n";
+}
+
+std::string ChatSseFormatter::delta_chunk(const std::string &text)
+{
+    if (text.empty()) {
+        return "";
+    }
+    nlohmann::json choice = {{"index", 0}, {"delta", {{"content", text}}}, {"finish_reason", nullptr}};
+    if (want_logprobs_) {
+        nlohmann::json arr = nlohmann::json::array();
+        size_t covered = 0;
+        while (!lp_pending_.empty() && covered + lp_pending_.front().first.size() <= text.size()) {
+            covered += lp_pending_.front().first.size();
+            arr.push_back(logprob_entry_to_json(lp_pending_.front().second));
+            lp_pending_.pop_front();
+        }
+        if (!arr.empty()) {
+            choice["logprobs"] = {{"content", std::move(arr)}};
+        }
+    }
+    nlohmann::json chunk = {
+        {"id", req_id_},
+        {"object", "chat.completion.chunk"},
+        {"created", created_},
+        {"model", model_name_},
+        {"choices", {choice}}};
+    return "data: " + chunk.dump() + "\n\n";
+}
+
+std::string ChatSseFormatter::feed(const std::string &tok_str, const TokenLogprob *lp)
+{
+    pending_ += tok_str;
+    ++completion_tokens_;
+    if (lp != nullptr) {
+        lp_pending_.emplace_back(tok_str, *lp);
+    }
+
+    std::string emit;
+    if (stop_.empty()) {
+        emit = utf8_stream_emit(pending_);
+    } else {
+        const size_t sp = find_stop_seq(pending_, stop_);
+        if (sp != std::string::npos) {
+            pending_.resize(sp);  // drop the match and everything after it
+            stopped_ = true;
+            // Drop logprob entries whose token text was truncated away;
+            // keep only entries fully inside the kept prefix.
+            size_t kept = 0;
+            auto it = lp_pending_.begin();
+            while (it != lp_pending_.end() && kept + it->first.size() <= sp) {
+                kept += it->first.size();
+                ++it;
+            }
+            lp_pending_.erase(it, lp_pending_.end());
+            emit = utf8_stream_emit(pending_);
+            return delta_chunk(emit);
+        }
+        // Holdback: never emit the last `holdback_` bytes while stop is
+        // active, so a match can never be partially sent.
+        const size_t emit_limit = pending_.size() > holdback_ ? pending_.size() - holdback_ : 0;
+        emit = utf8_stream_emit_n(pending_, emit_limit);
+    }
+    return delta_chunk(emit);
+}
+
+std::string ChatSseFormatter::finish(const char *finish_reason, size_t prompt_tokens)
+{
+    std::string out = delta_chunk(utf8_stream_flush(pending_));
+
+    nlohmann::json stop_chunk = {
+        {"id", req_id_},
+        {"object", "chat.completion.chunk"},
+        {"created", created_},
+        {"model", model_name_},
+        {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish_reason}}}}};
+    out += "data: " + stop_chunk.dump() + "\n\n";
+
+    if (include_usage_) {
+        nlohmann::json usage_chunk = {
+            {"id", req_id_},
+            {"object", "chat.completion.chunk"},
+            {"created", created_},
+            {"model", model_name_},
+            {"choices", nlohmann::json::array()},
+            {"usage",
+             {{"prompt_tokens", prompt_tokens},
+              {"completion_tokens", completion_tokens_},
+              {"total_tokens", prompt_tokens + completion_tokens_}}}};
+        out += "data: " + usage_chunk.dump() + "\n\n";
+    }
+    out += "data: [DONE]\n\n";
+    return out;
+}
+
 void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const std::string &prompt,
                   size_t max_new_tokens, const infer::Sampler &sampler, infer::KVCache &cache,
                   const std::string &req_id, const std::string &model_name, httplib::DataSink &sink,
@@ -629,18 +843,6 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
     if (prepend_bos && (ids.empty() || ids[0] != tokenizer.bos_id())) {
         ids.insert(ids.begin(), tokenizer.bos_id());
     }
-
-    const auto created = static_cast<int64_t>(
-        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-
-    nlohmann::json intro = {
-        {"id", req_id},
-        {"object", "chat.completion.chunk"},
-        {"created", created},
-        {"model", model_name},
-        {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}};
-    std::string intro_str = "data: " + intro.dump() + "\n\n";
-    sink.write(intro_str.data(), intro_str.size());
 
     const size_t prompt_tokens = ids.size();
     core::Tensor logits = prefill_llama(model, ids, cache, kv_ids);
@@ -659,54 +861,15 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
     const std::vector<float> *counts_ptr = penalties_on ? &tok_counts : nullptr;
     const bool want_logprobs = top_logprobs >= 0;
 
-    int next_id = sample_next_token(sampler, logits, counts_ptr, frequency_penalty, presence_penalty);
-    core::Tensor cur_logits = std::move(logits);
-    // Logprob entries queue in token order; each is attached to the SSE
-    // chunk that emits the tail of its token text (emit is a byte-prefix
-    // of `pending`, which is the concatenation of the queued tok_strs).
-    std::deque<std::pair<std::string, TokenLogprob>> lp_pending;
-    auto drain_logprobs = [&lp_pending](size_t emitted_bytes) {
-        nlohmann::json arr = nlohmann::json::array();
-        size_t covered = 0;
-        while (!lp_pending.empty() && covered + lp_pending.front().first.size() <= emitted_bytes) {
-            covered += lp_pending.front().first.size();
-            arr.push_back(logprob_entry_to_json(lp_pending.front().second));
-            lp_pending.pop_front();
-        }
-        return arr;
-    };
-    auto send_delta = [&](const std::string &text) {
-        if (text.empty()) {
-            return;
-        }
-        nlohmann::json choice = {
-            {"index", 0}, {"delta", {{"content", text}}}, {"finish_reason", nullptr}};
-        if (want_logprobs) {
-            nlohmann::json arr = drain_logprobs(text.size());
-            if (!arr.empty()) {
-                choice["logprobs"] = {{"content", std::move(arr)}};
-            }
-        }
-        nlohmann::json chunk = {
-            {"id", req_id},
-            {"object", "chat.completion.chunk"},
-            {"created", created},
-            {"model", model_name},
-            {"choices", {choice}}};
-        std::string chunk_str = "data: " + chunk.dump() + "\n\n";
-        sink.write(chunk_str.data(), chunk_str.size());
-    };
-
-    // Stop-sequence holdback: never emit the last `holdback` bytes of
-    // generated text while stop is active, so a match can never be partially
-    // sent before it is detected.
-    size_t holdback = 0;
-    for (const auto &s : stop) {
-        holdback = std::max(holdback, s.size());
+    ChatSseFormatter fmt(req_id, model_name, stop, include_usage, want_logprobs);
+    {
+        const std::string intro_str = fmt.intro();
+        sink.write(intro_str.data(), intro_str.size());
     }
 
-    std::string pending;
-    size_t completion_tokens = 0;
+    int next_id = sample_next_token(sampler, logits, counts_ptr, frequency_penalty, presence_penalty);
+    core::Tensor cur_logits = std::move(logits);
+
     bool stopped = false;
     for (size_t gen = 0; gen < max_new_tokens; ++gen) {
         if (sink.is_writable && !sink.is_writable()) {
@@ -722,37 +885,20 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
             metrics->on_token_generated(0.0f);
         }
 
-        pending += tok_str;
-        ++completion_tokens;
+        TokenLogprob lp_storage;
+        const TokenLogprob *lp_ptr = nullptr;
         if (want_logprobs) {
-            lp_pending.emplace_back(
-                tok_str, make_logprob_entry(cur_logits, next_id, top_logprobs, sampler.temperature(), tokenizer));
+            lp_storage = make_logprob_entry(cur_logits, next_id, top_logprobs, sampler.temperature(), tokenizer);
+            lp_ptr = &lp_storage;
         }
-        std::string emit;
-        if (stop.empty()) {
-            emit = utf8_stream_emit(pending);
-        } else {
-            const size_t sp = find_stop_seq(pending, stop);
-            if (sp != std::string::npos) {
-                pending.resize(sp);  // drop the match and everything after it
-                stopped = true;
-                // Drop logprob entries whose token text was truncated away;
-                // keep only entries fully inside the kept prefix.
-                size_t kept = 0;
-                auto it = lp_pending.begin();
-                while (it != lp_pending.end() && kept + it->first.size() <= sp) {
-                    kept += it->first.size();
-                    ++it;
-                }
-                lp_pending.erase(it, lp_pending.end());
-                emit = utf8_stream_emit(pending);
-                send_delta(emit);
-                break;
-            }
-            const size_t emit_limit = pending.size() > holdback ? pending.size() - holdback : 0;
-            emit = utf8_stream_emit_n(pending, emit_limit);
+        const std::string chunk = fmt.feed(tok_str, lp_ptr);
+        if (!chunk.empty()) {
+            sink.write(chunk.data(), chunk.size());
         }
-        send_delta(emit);
+        if (fmt.stopped()) {
+            stopped = true;
+            break;
+        }
 
         if (gen + 1 == max_new_tokens) {
             break;
@@ -768,36 +914,8 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
         cur_logits = std::move(next_logits);
     }
 
-    const std::string tail = utf8_stream_flush(pending);
-    send_delta(tail);
-
-    const char *finish = stopped ? "stop" : "length";
-    nlohmann::json stop_chunk = {
-        {"id", req_id},
-        {"object", "chat.completion.chunk"},
-        {"created", created},
-        {"model", model_name},
-        {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish}}}}};
-    std::string stop_str = "data: " + stop_chunk.dump() + "\n\n";
-    sink.write(stop_str.data(), stop_str.size());
-
-    if (include_usage) {
-        nlohmann::json usage_chunk = {
-            {"id", req_id},
-            {"object", "chat.completion.chunk"},
-            {"created", created},
-            {"model", model_name},
-            {"choices", nlohmann::json::array()},
-            {"usage",
-             {{"prompt_tokens", prompt_tokens},
-              {"completion_tokens", completion_tokens},
-              {"total_tokens", prompt_tokens + completion_tokens}}}};
-        std::string usage_str = "data: " + usage_chunk.dump() + "\n\n";
-        sink.write(usage_str.data(), usage_str.size());
-    }
-
-    const std::string done_str = "data: [DONE]\n\n";
-    sink.write(done_str.data(), done_str.size());
+    const std::string tail_str = fmt.finish(stopped ? "stop" : "length", prompt_tokens);
+    sink.write(tail_str.data(), tail_str.size());
 
     if (kv_ids) {
         *kv_ids = ids;

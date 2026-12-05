@@ -60,10 +60,9 @@ TEST(ToxicityClassifier, Threshold)
     std::vector<int> tokens = {1, 2, 3};
     float score = classifier.score(tokens);
 
-    // Check that is_toxic can be called
+    // is_toxic must be exactly consistent with score > threshold (strict >)
     bool is_toxic = classifier.is_toxic(tokens);
-    // Just verify it returns a boolean value
-    EXPECT_TRUE(is_toxic == true || is_toxic == false);
+    EXPECT_EQ(is_toxic, score > 0.5f);
 }
 
 TEST(Sanitizer, LengthLimit)

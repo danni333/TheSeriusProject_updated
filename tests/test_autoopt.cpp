@@ -119,15 +119,15 @@ TEST(Sandbox, TestCorrectness) {
     input2[0] = 0.5f; input2[1] = -1.5f; input2[2] = 2.5f;
     test_inputs.push_back(input2);
 
-    // Correct kernel should pass
+    // Correct kernel should pass — identical function gives bit-exact output
     VerificationResult res = sandbox.verify(identity_kernel, identity_kernel, test_inputs);
     EXPECT_TRUE(res.passed);
-    EXPECT_LE(res.max_error, 1e-5f);
+    EXPECT_FLOAT_EQ(res.max_error, 0.0f);
 
-    // Incorrect kernel should fail
+    // Incorrect kernel (+1.0 on every element) should fail with error exactly 1.0
     res = sandbox.verify(identity_kernel, incorrect_kernel, test_inputs);
     EXPECT_FALSE(res.passed);
-    EXPECT_GT(res.max_error, 1e-5f);
+    EXPECT_FLOAT_EQ(res.max_error, 1.0f);
 }
 
 TEST(Sandbox, TestSpeedup) {
@@ -254,8 +254,17 @@ TEST(AutoRefactorer, TestOptimizeHotspotSuccess) {
     RefactorReport report = refactorer.optimize_hotspot(
         kernel_name, fast_identity, dummy_source, test_inputs);
 
-    // Should at least not crash
-    EXPECT_FALSE(report.kernel_name.empty());
+    // The report must be internally consistent: kernel name echoed back, a
+    // reason is always recorded, and a successful optimization must have
+    // actually hot-swapped (version bumped) with speedup above the threshold.
+    EXPECT_EQ(report.kernel_name, kernel_name);
+    EXPECT_FALSE(report.reason.empty());
+    if (report.optimized) {
+        EXPECT_EQ(hot_swap.get_version(kernel_name), 2);
+        EXPECT_GE(report.speedup, 1.05f);
+    } else {
+        EXPECT_EQ(hot_swap.get_version(kernel_name), 1);
+    }
 }
 
 TEST(AutoRefactorer, TestOptimizeHotspotVerificationFailure) {

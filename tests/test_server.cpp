@@ -24,6 +24,7 @@
 #include <unistd.h>
 #endif
 
+#include "server/gen_scheduler.h"
 #include "server/metrics.h"
 #include "tokenizer/bpe.h"
 #include "transformer/llama_model.h"
@@ -623,6 +624,88 @@ int ws_test_recv_frame(ws_fd_t fd, std::string &payload)
 
 }  // namespace
 
+TEST(ServerTest, BatchSchedulerConcurrent)
+{
+    int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::model::LLamaConfig config;
+    config.vocab_size = 100;
+    config.hidden_size = 64;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 4;
+    config.intermediate_size = 128;
+    config.num_hidden_layers = 1;
+    config.max_position_embeddings = 64;
+
+    // max_batch > 1 routes generation through LlamaGenScheduler: slots are
+    // admitted, prefilled serially, then decode-stepped together via
+    // llama_decode_batch — outside inference_mutex_.
+    serius::server::ServerConfig server_cfg;
+    server_cfg.port = static_cast<uint16_t>(port);
+    server_cfg.max_batch = 8;
+    serius::server::Server server(server_cfg);
+    server.set_model_name("llama-batch");
+    server.set_llama_model(std::make_unique<serius::model::LLaMAModel>(config),
+                           std::make_unique<serius::BPETokenizer>());
+
+    std::thread server_thread([&] { server.run(); });
+
+    httplib::Client probe("127.0.0.1", port);
+    wait_for_server(probe);
+
+    // 8 concurrent requests == max_batch: every slot must complete.
+    constexpr int kClients = 8;
+    std::vector<int> statuses(kClients, -1);
+    std::vector<std::string> errors(kClients);
+    std::vector<std::thread> workers;
+    workers.reserve(kClients);
+    for (int i = 0; i < kClients; ++i) {
+        workers.emplace_back([&, i] {
+            httplib::Client client("127.0.0.1", port);
+            client.set_connection_timeout(10);
+            client.set_read_timeout(30);
+            nlohmann::json body = {
+                {"model", "llama-batch"},
+                {"messages", {{{"role", "user"}, {"content", "Hi " + std::to_string(i)}}}} ,
+                {"max_tokens", 4},
+                {"temperature", 0.0f}
+            };
+            auto res = client.Post("/v1/chat/completions", body.dump(), "application/json");
+            if (res) {
+                statuses[i] = res->status;
+                if (res->status == 200) {
+                    const auto j = nlohmann::json::parse(res->body);
+                    EXPECT_FALSE(j["choices"][0]["message"]["content"].get<std::string>().empty());
+                }
+            } else {
+                errors[i] = httplib::to_string(res.error());
+            }
+        });
+    }
+    for (auto &t : workers) t.join();
+
+    for (int i = 0; i < kClients; ++i) {
+        EXPECT_EQ(statuses[i], 200) << "client " << i << " error: " << errors[i];
+    }
+
+    // Streaming path through the scheduler as well.
+    httplib::Client client("127.0.0.1", port);
+    nlohmann::json stream_body = {
+        {"model", "llama-batch"},
+        {"messages", {{{"role", "user"}, {"content", "stream"}}}} ,
+        {"max_tokens", 3},
+        {"stream", true}
+    };
+    auto sres = client.Post("/v1/chat/completions", stream_body.dump(), "application/json");
+    ASSERT_TRUE(sres);
+    EXPECT_EQ(sres->status, 200);
+    EXPECT_NE(sres->body.find("[DONE]"), std::string::npos);
+
+    server.stop();
+    server_thread.join();
+}
+
 TEST(ServerTest, WebSocketStreaming)
 {
 #if defined(_WIN32)
@@ -690,3 +773,458 @@ TEST(ServerTest, WebSocketStreaming)
     server.stop();
     server_thread.join();
 }
+
+TEST(ServerTest, BatchSchedulerMetricsAndZeroMaxTokens)
+{
+    int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::model::LLamaConfig config;
+    config.vocab_size = 100;
+    config.hidden_size = 64;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 4;
+    config.intermediate_size = 128;
+    config.num_hidden_layers = 1;
+    config.max_position_embeddings = 64;
+
+    serius::server::ServerConfig server_cfg;
+    server_cfg.port = static_cast<uint16_t>(port);
+    server_cfg.max_batch = 4;
+    serius::server::Server server(server_cfg);
+    server.set_model_name("llama-metrics");
+    server.set_llama_model(std::make_unique<serius::model::LLaMAModel>(config),
+                           std::make_unique<serius::BPETokenizer>());
+
+    std::thread server_thread([&] { server.run(); });
+    httplib::Client probe("127.0.0.1", port);
+    wait_for_server(probe);
+
+    // max_tokens: 0 should complete cleanly with 0 completion tokens.
+    {
+        nlohmann::json body = {
+            {"model", "llama-metrics"},
+            {"messages", {{{"role", "user"}, {"content", "zero"}}}},
+            {"max_tokens", 0},
+        };
+        auto res = probe.Post("/v1/chat/completions", body.dump(), "application/json");
+        ASSERT_TRUE(res);
+        ASSERT_EQ(res->status, 200);
+        auto j = nlohmann::json::parse(res->body);
+        EXPECT_EQ(j["choices"][0]["finish_reason"], "length");
+        EXPECT_EQ(j["usage"]["completion_tokens"], 0);
+    }
+
+    // Run 4 concurrent batched requests so tokens are generated through the scheduler.
+    constexpr int kClients = 4;
+    std::vector<int> statuses(kClients, 0);
+    std::vector<std::thread> workers;
+    for (int i = 0; i < kClients; ++i) {
+        workers.emplace_back([&, i] {
+            httplib::Client c("127.0.0.1", port);
+            c.set_read_timeout(30, 0);
+            nlohmann::json body = {
+                {"model", "llama-metrics"},
+                {"messages", {{{"role", "user"}, {"content", "hi " + std::to_string(i)}}}},
+                {"max_tokens", 4},
+                {"temperature", 0.0},
+            };
+            if (auto r = c.Post("/v1/chat/completions", body.dump(), "application/json")) {
+                statuses[i] = r->status;
+            }
+        });
+    }
+    for (auto &t : workers) t.join();
+    for (int s : statuses) EXPECT_EQ(s, 200);
+
+    // Check Prometheus text metrics and JSON metrics.
+    auto prom = probe.Get("/metrics");
+    ASSERT_TRUE(prom);
+    EXPECT_EQ(prom->status, 200);
+    EXPECT_NE(prom->body.find("llm_scheduler_running_slots 0"), std::string::npos);
+    EXPECT_NE(prom->body.find("llm_scheduler_waiting_slots 0"), std::string::npos);
+    EXPECT_NE(prom->body.find("llm_requests_cancelled_total 0"), std::string::npos);
+    EXPECT_NE(prom->body.find("llm_requests_timed_out_total 0"), std::string::npos);
+
+    auto jm_res = probe.Get("/metrics", httplib::Headers{{"Accept", "application/json"}});
+    ASSERT_TRUE(jm_res);
+    EXPECT_EQ(jm_res->status, 200);
+    auto jm = nlohmann::json::parse(jm_res->body);
+    EXPECT_GE(jm["requests_total"].get<long long>(), 5);
+    EXPECT_GT(jm["tokens_generated_total"].get<long long>(), 0);
+    EXPECT_EQ(jm["active_requests"].get<int>(), 0);
+    EXPECT_EQ(jm["scheduler_running_slots"].get<int>(), 0);
+    EXPECT_EQ(jm["scheduler_waiting_slots"].get<int>(), 0);
+
+    server.stop();
+    server_thread.join();
+}
+
+TEST(ServerTest, BatchSchedulerQueueFullCancelAndTimeout)
+{
+    // 1) Direct scheduler tests for cancel + timeout + queue-full metrics.
+    {
+        serius::model::LLamaConfig config;
+        config.vocab_size = 100;
+        config.hidden_size = 64;
+        config.num_attention_heads = 4;
+        config.num_key_value_heads = 4;
+        config.intermediate_size = 128;
+        config.num_hidden_layers = 1;
+        config.max_position_embeddings = 64;
+
+        serius::model::LLaMAModel model(config);
+        serius::BPETokenizer tok;
+        serius::server::InferenceMetrics metrics;
+        serius::server::LlamaGenScheduler sched(model, tok, /*max_batch=*/2, /*max_waiting=*/4, &metrics);
+
+        serius::server::GenParams gp;
+        gp.max_new_tokens = 200;
+        gp.temperature = 0.0f;
+        gp.timeout_ms = 1;
+        auto s_to = sched.submit("timeout probe", gp);
+        ASSERT_TRUE(s_to);
+        auto r_to = serius::server::gen_slot_result(s_to, 5000);
+        EXPECT_EQ(r_to.finish_reason, "timeout");
+        EXPECT_GE(metrics.requests_timed_out(), 1);
+
+        gp.timeout_ms = 0;
+        auto s_can = sched.submit("cancel probe", gp);
+        ASSERT_TRUE(s_can);
+        s_can->cancel();
+        auto r_can = serius::server::gen_slot_result(s_can, 5000);
+        EXPECT_EQ(r_can.finish_reason, "cancelled");
+        EXPECT_GE(metrics.requests_cancelled(), 1);
+
+        EXPECT_EQ(metrics.scheduler_running(), 0);
+        EXPECT_EQ(metrics.scheduler_waiting(), 0);
+    }
+
+    // 2) HTTP 503 when waiting queue is full (max_waiting=0) + 400 on negative timeout_ms.
+    {
+        int port = find_free_port();
+        ASSERT_GT(port, 0);
+
+        serius::model::LLamaConfig config;
+        config.vocab_size = 100;
+        config.hidden_size = 64;
+        config.num_attention_heads = 4;
+        config.num_key_value_heads = 4;
+        config.intermediate_size = 128;
+        config.num_hidden_layers = 1;
+        config.max_position_embeddings = 64;
+
+        serius::server::ServerConfig server_cfg;
+        server_cfg.port = static_cast<uint16_t>(port);
+        server_cfg.max_batch = 2;
+        server_cfg.max_waiting = 0;  // reject every submission cleanly
+        serius::server::Server server(server_cfg);
+        server.set_model_name("llama-qfull");
+        server.set_llama_model(std::make_unique<serius::model::LLaMAModel>(config),
+                               std::make_unique<serius::BPETokenizer>());
+
+        std::thread server_thread([&] { server.run(); });
+        httplib::Client probe("127.0.0.1", port);
+        wait_for_server(probe);
+
+        nlohmann::json bad_to = {
+            {"model", "llama-qfull"},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+            {"timeout_ms", -5},
+        };
+        auto r_bad = probe.Post("/v1/chat/completions", bad_to.dump(), "application/json");
+        ASSERT_TRUE(r_bad);
+        EXPECT_EQ(r_bad->status, 400);
+
+        nlohmann::json body = {
+            {"model", "llama-qfull"},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+            {"max_tokens", 4},
+        };
+        auto r_full = probe.Post("/v1/chat/completions", body.dump(), "application/json");
+        ASSERT_TRUE(r_full);
+        EXPECT_EQ(r_full->status, 503);
+        auto jf = nlohmann::json::parse(r_full->body);
+        EXPECT_EQ(jf["error"]["code"], "queue_full");
+
+        auto jm_res = probe.Get("/metrics", httplib::Headers{{"Accept", "application/json"}});
+        ASSERT_TRUE(jm_res);
+        auto jm = nlohmann::json::parse(jm_res->body);
+        EXPECT_EQ(jm["active_requests"].get<int>(), 0);
+        EXPECT_GE(jm["requests_rejected_total"].get<long long>(), 1);
+
+        server.stop();
+        server_thread.join();
+    }
+
+    // 3) HTTP 504 on timeout_ms = 1 when generation takes > 1 ms.
+    {
+        int port = find_free_port();
+        ASSERT_GT(port, 0);
+
+        serius::model::LLamaConfig config;
+        config.vocab_size = 256;
+        config.hidden_size = 256;
+        config.num_attention_heads = 4;
+        config.num_key_value_heads = 4;
+        config.intermediate_size = 512;
+        config.num_hidden_layers = 4;
+        config.max_position_embeddings = 512;
+
+        serius::server::ServerConfig server_cfg;
+        server_cfg.port = static_cast<uint16_t>(port);
+        server_cfg.max_batch = 2;
+        serius::server::Server server(server_cfg);
+        server.set_model_name("llama-to");
+        server.set_llama_model(std::make_unique<serius::model::LLaMAModel>(config),
+                               std::make_unique<serius::BPETokenizer>());
+
+        std::thread server_thread([&] { server.run(); });
+        httplib::Client probe("127.0.0.1", port);
+        probe.set_read_timeout(30, 0);
+        wait_for_server(probe);
+
+        nlohmann::json body = {
+            {"model", "llama-to"},
+            {"messages", {{{"role", "user"}, {"content", "long generation"}}}},
+            {"max_tokens", 300},
+            {"temperature", 0.0},
+            {"timeout_ms", 1},
+        };
+        auto res = probe.Post("/v1/chat/completions", body.dump(), "application/json");
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 504);
+        auto j = nlohmann::json::parse(res->body);
+        EXPECT_EQ(j["error"]["code"], "timeout");
+
+        server.stop();
+        server_thread.join();
+    }
+}
+
+TEST(ServerTest, RagUnavailableWhenDisabled)
+{
+    int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::server::Server server(static_cast<uint16_t>(port));
+    std::thread server_thread([&] { server.run(); });
+    httplib::Client client("127.0.0.1", port);
+    wait_for_server(client);
+
+    auto g = client.Get("/v1/rag/documents");
+    ASSERT_TRUE(g);
+#ifdef SERIUS_EXPERIMENTAL_RAG
+    EXPECT_EQ(g->status, 503);
+    auto jg = nlohmann::json::parse(g->body);
+    EXPECT_EQ(jg["error"]["type"], "rag_unavailable");
+
+    auto p = client.Post("/v1/rag/query", "{\"query\":\"hello\"}", "application/json");
+    ASSERT_TRUE(p);
+    EXPECT_EQ(p->status, 503);
+#else
+    EXPECT_EQ(g->status, 404);
+#endif
+
+    server.stop();
+    server_thread.join();
+}
+
+#ifdef SERIUS_EXPERIMENTAL_RAG
+TEST(ServerTest, RagCrudAndQuery)
+{
+    int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::server::ServerConfig cfg;
+    cfg.port = static_cast<uint16_t>(port);
+    cfg.rag_enabled = true;
+    cfg.rag_index_path.clear();  // in-memory only
+    cfg.rag_embedding_dim = 64;
+    cfg.rag_chunk_size = 200;
+    cfg.rag_chunk_overlap = 20;
+    cfg.rag_top_k = 3;
+    cfg.rag_threshold = 0.5f;
+    cfg.rag_hybrid = true;
+
+    serius::server::Server server(cfg);
+    std::thread server_thread([&] { server.run(); });
+    httplib::Client client("127.0.0.1", port);
+    wait_for_server(client);
+
+    // Bad inputs
+    auto bad_json = client.Post("/v1/rag/documents", "{bad", "application/json");
+    ASSERT_TRUE(bad_json);
+    EXPECT_EQ(bad_json->status, 400);
+
+    auto no_text = client.Post("/v1/rag/documents", "{\"id\":\"empty\"}", "application/json");
+    ASSERT_TRUE(no_text);
+    EXPECT_EQ(no_text->status, 400);
+
+    // Ingest two documents
+    auto ing1 = client.Post(
+        "/v1/rag/documents",
+        nlohmann::json{{"id", "doc_alpha"},
+                       {"text", "Serius uses CUDA graphs and continuous batching for fast LLM serving."},
+                       {"metadata", {{"topic", "inference"}}}}
+            .dump(),
+        "application/json");
+    ASSERT_TRUE(ing1);
+    ASSERT_EQ(ing1->status, 200);
+    auto j1 = nlohmann::json::parse(ing1->body);
+    EXPECT_EQ(j1["id"], "doc_alpha");
+    EXPECT_GE(j1["chunks"].get<size_t>(), 1u);
+
+    auto ing2 = client.Post(
+        "/v1/rag/documents",
+        nlohmann::json{{"id", "doc_beta"},
+                       {"text", "Bananas and strawberries are delicious summer fruits."}}
+            .dump(),
+        "application/json");
+    ASSERT_TRUE(ing2);
+    ASSERT_EQ(ing2->status, 200);
+
+    // List documents
+    auto lst = client.Get("/v1/rag/documents");
+    ASSERT_TRUE(lst);
+    ASSERT_EQ(lst->status, 200);
+    auto jl = nlohmann::json::parse(lst->body);
+    EXPECT_EQ(jl["documents"].size(), 2u);
+    EXPECT_GE(jl["total_chunks"].get<size_t>(), 2u);
+
+    // Query validation + retrieval
+    auto bad_q = client.Post("/v1/rag/query", "{\"query\":\"\"}", "application/json");
+    ASSERT_TRUE(bad_q);
+    EXPECT_EQ(bad_q->status, 400);
+
+    auto bad_k = client.Post("/v1/rag/query", "{\"query\":\"CUDA\",\"top_k\":-1}", "application/json");
+    ASSERT_TRUE(bad_k);
+    EXPECT_EQ(bad_k->status, 400);
+
+    auto qres = client.Post(
+        "/v1/rag/query",
+        nlohmann::json{{"query", "CUDA graphs continuous batching"}, {"top_k", 1}}.dump(),
+        "application/json");
+    ASSERT_TRUE(qres);
+    ASSERT_EQ(qres->status, 200);
+    auto jq = nlohmann::json::parse(qres->body);
+    ASSERT_EQ(jq["data"].size(), 1u);
+    EXPECT_EQ(jq["data"][0]["metadata"]["doc_id"], "doc_alpha");
+
+    // Delete one document
+    auto del = client.Delete("/v1/rag/documents/doc_alpha");
+    ASSERT_TRUE(del);
+    ASSERT_EQ(del->status, 200);
+    auto jd = nlohmann::json::parse(del->body);
+    EXPECT_EQ(jd["removed"], "doc_alpha");
+    EXPECT_GE(jd["chunks_removed"].get<size_t>(), 1u);
+
+    auto list_after_del = client.Get("/v1/rag/documents");
+    ASSERT_TRUE(list_after_del);
+    auto jl2 = nlohmann::json::parse(list_after_del->body);
+    ASSERT_EQ(jl2["documents"].size(), 1u);
+    EXPECT_EQ(jl2["documents"][0]["id"], "doc_beta");
+
+    // Clear index
+    auto clr = client.Post("/v1/rag/clear", "", "application/json");
+    ASSERT_TRUE(clr);
+    ASSERT_EQ(clr->status, 200);
+    auto list_after_clear = client.Get("/v1/rag/documents");
+    ASSERT_TRUE(list_after_clear);
+    EXPECT_EQ(nlohmann::json::parse(list_after_clear->body)["total_chunks"], 0);
+
+    server.stop();
+    server_thread.join();
+}
+
+TEST(ServerTest, RagChatCompletionInjection)
+{
+    int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::model::LLamaConfig config;
+    config.vocab_size = 100;
+    config.hidden_size = 64;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 4;
+    config.intermediate_size = 128;
+    config.num_hidden_layers = 1;
+    config.max_position_embeddings = 256;
+
+    serius::server::ServerConfig cfg;
+    cfg.port = static_cast<uint16_t>(port);
+    cfg.rag_enabled = true;
+    cfg.rag_index_path.clear();
+    cfg.rag_embedding_dim = 64;
+    cfg.rag_hybrid = true;
+
+    serius::server::Server server(cfg);
+    server.set_model_name("llama-rag");
+    server.set_llama_model(std::make_unique<serius::model::LLaMAModel>(config),
+                           std::make_unique<serius::BPETokenizer>());
+
+    std::thread server_thread([&] { server.run(); });
+    httplib::Client client("127.0.0.1", port);
+    wait_for_server(client);
+
+    auto ing = client.Post(
+        "/v1/rag/documents",
+        nlohmann::json{{"id", "flux_doc"},
+                       {"text", "The quantum flux capacitor requires exactly 1.21 gigawatts of power."}}
+            .dump(),
+        "application/json");
+    ASSERT_TRUE(ing);
+    ASSERT_EQ(ing->status, 200);
+
+    // Invalid "rag" type -> 400
+    auto r_bad = client.Post(
+        "/v1/chat/completions",
+        nlohmann::json{{"model", "llama-rag"},
+                       {"messages", {{{"role", "user"}, {"content", "quantum flux capacitor"}}}},
+                       {"rag", "not_a_bool"}}
+            .dump(),
+        "application/json");
+    ASSERT_TRUE(r_bad);
+    EXPECT_EQ(r_bad->status, 400);
+
+    // Baseline without RAG
+    auto r_no = client.Post(
+        "/v1/chat/completions",
+        nlohmann::json{{"model", "llama-rag"},
+                       {"messages", {{{"role", "user"}, {"content", "quantum flux capacitor"}}}},
+                       {"max_tokens", 2},
+                       {"rag", false}}
+            .dump(),
+        "application/json");
+    ASSERT_TRUE(r_no);
+    ASSERT_EQ(r_no->status, 200);
+    const size_t base_prompt_tokens =
+        nlohmann::json::parse(r_no->body)["usage"]["prompt_tokens"].get<size_t>();
+
+    auto qchk = client.Post(
+        "/v1/rag/query",
+        nlohmann::json{{"query", "quantum flux capacitor"}, {"top_k", 1}}.dump(),
+        "application/json");
+    ASSERT_TRUE(qchk);
+    ASSERT_EQ(qchk->status, 200);
+    EXPECT_FALSE(nlohmann::json::parse(qchk->body)["data"].empty()) << "qchk=" << qchk->body;
+
+    // With RAG: retrieved context chunk is injected into the prompt
+    auto r_yes = client.Post(
+        "/v1/chat/completions",
+        nlohmann::json{{"model", "llama-rag"},
+                       {"messages", {{{"role", "user"}, {"content", "quantum flux capacitor"}}}},
+                       {"max_tokens", 2},
+                       {"rag", {{"enabled", true}, {"top_k", 1}}}}
+            .dump(),
+        "application/json");
+    ASSERT_TRUE(r_yes);
+    ASSERT_EQ(r_yes->status, 200);
+    const size_t rag_prompt_tokens =
+        nlohmann::json::parse(r_yes->body)["usage"]["prompt_tokens"].get<size_t>();
+    EXPECT_GT(rag_prompt_tokens, base_prompt_tokens) << "r_yes=" << r_yes->body;
+
+    server.stop();
+    server_thread.join();
+}
+#endif

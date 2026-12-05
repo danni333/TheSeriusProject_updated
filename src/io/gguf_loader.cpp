@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -14,6 +15,18 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "../transformer/config.h"
 
@@ -602,6 +615,66 @@ void quantize_f32_to_q41(const float *w, size_t in, size_t out, quant::QuantWeig
     }
 }
 
+// Dequantize Q8_0 packed rows to dense fp32 in [out][in] row-major order
+// (same layout dequantize_quant_weight_dense produces).
+void q80_dequant_f32(const quant::QuantWeight &w, float *f32)
+{
+    const size_t bpr = w.in / 32;
+    for (size_t r = 0; r < w.out; ++r) {
+        const uint8_t *row = w.bytes.data() + r * bpr * 34;
+        float *dst = f32 + r * w.in;
+        for (size_t b = 0; b < bpr; ++b) {
+            const uint8_t *blk = row + b * 34;
+            const float d = half_to_float(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
+            const int8_t *q = reinterpret_cast<const int8_t *>(blk + 2);
+            for (size_t j = 0; j < 32; ++j) {
+                dst[b * 32 + j] = static_cast<float>(q[j]) * d;
+            }
+        }
+    }
+}
+
+// Row-major FP32 [out][in] -> Q4_0 QuantWeight (fp16 d + 32 x 4-bit,
+// w = (nib - 8) * d). Scalar; load-time only.
+void quantize_f32_to_q40(const float *w, size_t in, size_t out, quant::QuantWeight &qw)
+{
+    if (in == 0 || out == 0 || (in % 32) != 0) {
+        return;
+    }
+    const size_t bpr = in / 32;
+    qw.type = quant::QuantType::Q4_0;
+    qw.in = in;
+    qw.out = out;
+    qw.bytes.assign(out * bpr * 18, 0);
+    for (size_t r = 0; r < out; ++r) {
+        const float *wr = w + r * in;
+        uint8_t *dr = qw.bytes.data() + r * bpr * 18;
+        for (size_t b = 0; b < bpr; ++b) {
+            const float *wb = wr + b * 32;
+            float amax = 0.0F;
+            for (int j = 0; j < 32; ++j) {
+                amax = amax < std::fabs(wb[j]) ? std::fabs(wb[j]) : amax;
+            }
+            const float d = (amax > 0.0F) ? (amax / 7.0F) : 1e-8F;
+            uint8_t *ob = dr + b * 18;
+            const uint16_t d16 = f32_to_f16(d);
+            ob[0] = static_cast<uint8_t>(d16 & 0xFF);
+            ob[1] = static_cast<uint8_t>(d16 >> 8);
+            for (int j = 0; j < 16; ++j) {
+                int n0 = 8, n1 = 8;
+                const float v0 = wb[j], v1 = wb[j + 16];
+                int q0 = static_cast<int>(std::lrintf(v0 / d));
+                int q1 = static_cast<int>(std::lrintf(v1 / d));
+                q0 = q0 < -8 ? -8 : (q0 > 7 ? 7 : q0);
+                q1 = q1 < -8 ? -8 : (q1 > 7 ? 7 : q1);
+                n0 = q0 + 8;
+                n1 = q1 + 8;
+                ob[2 + j] = static_cast<uint8_t>(n0 | (n1 << 4));
+            }
+        }
+    }
+}
+
 }  // anonymous namespace
 
 quant::QuantWeight quant_weight_q4k_to_q41(const quant::QuantWeight &w)
@@ -620,21 +693,21 @@ quant::QuantWeight quant_weight_q80_to_q41(const quant::QuantWeight &w)
     if (w.type != quant::QuantType::Q8_0 || w.in == 0 || w.out == 0 || (w.in % 32) != 0) {
         return out;
     }
-    const size_t bpr = w.in / 32;
     std::vector<float> f32(static_cast<size_t>(w.out) * w.in);
-    for (size_t r = 0; r < w.out; ++r) {
-        const uint8_t *row = w.bytes.data() + r * bpr * 34;
-        float *dst = f32.data() + r * w.in;
-        for (size_t b = 0; b < bpr; ++b) {
-            const uint8_t *blk = row + b * 34;
-            const float d = half_to_float(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
-            const int8_t *q = reinterpret_cast<const int8_t *>(blk + 2);
-            for (size_t j = 0; j < 32; ++j) {
-                dst[b * 32 + j] = static_cast<float>(q[j]) * d;
-            }
-        }
-    }
+    q80_dequant_f32(w, f32.data());
     quantize_f32_to_q41(f32.data(), w.in, w.out, out);
+    return out;
+}
+
+quant::QuantWeight quant_weight_q80_to_q40(const quant::QuantWeight &w)
+{
+    quant::QuantWeight out;
+    if (w.type != quant::QuantType::Q8_0 || w.in == 0 || w.out == 0 || (w.in % 32) != 0) {
+        return out;
+    }
+    std::vector<float> f32(static_cast<size_t>(w.out) * w.in);
+    q80_dequant_f32(w, f32.data());
+    quantize_f32_to_q40(f32.data(), w.in, w.out, out);
     return out;
 }
 
@@ -708,7 +781,7 @@ uint64_t stream_remaining(std::ifstream &f)
 
 bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out)
 {
-    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
+    if (a != 0 && b > (std::numeric_limits<uint64_t>::max)() / a) {
         return false;
     }
     *out = a * b;
@@ -1180,6 +1253,62 @@ GGUFWeightStats gguf_weight_stats(const std::string &path)
     return out;
 }
 
+namespace {
+
+// Total physical RAM, NOT available: the packed-only decision is taken twice
+// per load (once before model construction to defer param allocation, once
+// inside the weight loader). Available RAM shrinks between the two calls —
+// a decision based on it could flip and leave deferred params unfilled.
+uint64_t total_system_ram_bytes()
+{
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) {
+        return ms.ullTotalPhys;
+    }
+    return 0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page_size <= 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+#endif
+}
+
+}  // namespace
+
+bool gguf_packed_only_for(const std::string &path)
+{
+#if defined(_MSC_VER)
+    char buf[8];
+    size_t len = 0;
+    if (getenv_s(&len, buf, sizeof(buf), "SERIUS_GGUF_PACKED_ONLY") == 0 && len > 0) {
+        return buf[0] == '1';
+    }
+#else
+    const char *e = std::getenv("SERIUS_GGUF_PACKED_ONLY");
+    if (e != nullptr && e[0] != '\0') {
+        return e[0] == '1';
+    }
+#endif
+    const GGUFWeightStats stats = gguf_weight_stats(path);
+    const uint64_t total_ram = total_system_ram_bytes();
+    if (!stats.valid || total_ram == 0 || stats.total_params == 0) {
+        return false;
+    }
+    // Dense FP32 copies of every tensor cost ~4 B/param on top of the packed
+    // weights and the runtime buffers. Keep them only when they fit in ~40%
+    // of physical RAM; beyond that the loader would page-thrash (or fail
+    // outright on large models). The estimate also covers the dense params
+    // the model allocates at construction, so the threshold must leave room
+    // for them plus the packed weights and runtime buffers.
+    const long double est_fp32 = static_cast<long double>(stats.total_params) * 4.0L;
+    return est_fp32 > static_cast<long double>(total_ram) * 0.4L;
+}
+
 std::optional<GGUFTensorInfo> get_tensor_info(const std::string &path, const std::string &tensor_name)
 {
     GGUFMeta meta = load_gguf_metadata(path);
@@ -1288,18 +1417,23 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
         std::fprintf(stderr, "[GGUF] tensor %s skipped: %s\n", info.name.c_str(), reason.c_str());
     };
 
+    // Packed-only mode (env override or automatic RAM-based decision — see
+    // gguf_packed_only_for): skip the dense FP32 copies of quantized 2D
+    // weights; this is where the ~4 B/param RAM saving happens.
+    const bool packed_only = quant_out != nullptr && gguf_packed_only_for(path);
+
     for (const auto &info : tensor_infos) {
         // Checked product of dims — crafted shapes must not overflow.
         uint64_t numel64 = 1;
         bool dims_bad = false;
         for (uint64_t dim : info.shape) {
-            if (dim != 0 && numel64 > std::numeric_limits<uint64_t>::max() / dim) {
+            if (dim != 0 && numel64 > (std::numeric_limits<uint64_t>::max)() / dim) {
                 dims_bad = true;
                 break;
             }
             numel64 *= dim;
         }
-        if (dims_bad || numel64 == 0 || numel64 > std::numeric_limits<size_t>::max()) {
+        if (dims_bad || numel64 == 0 || numel64 > (std::numeric_limits<size_t>::max)()) {
             skip_or_fail(info, "has invalid shape/dimensions");
             continue;
         }
@@ -1616,22 +1750,8 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             continue;
         }
 
-        // SERIUS_GGUF_PACKED_ONLY: for 2D weights that produced a packed
-        // QuantWeight, skip the dense FP32 copy entirely — this is where the
-        // ~4 B/param RAM saving actually happens (the model-side copies are
-        // released later by the loader and prefill dequantizes on the fly).
         // token_embd/output.weight stay dense: embeddings are gathered every
         // token and the lm_head fallback needs FP32.
-        static const bool packed_only = [] {
-#if defined(_MSC_VER)
-            char buf[8];
-            size_t len = 0;
-            return getenv_s(&len, buf, sizeof(buf), "SERIUS_GGUF_PACKED_ONLY") == 0 && len > 0 && buf[0] == '1';
-#else
-            const char *e = std::getenv("SERIUS_GGUF_PACKED_ONLY");
-            return e != nullptr && e[0] == '1';
-#endif
-        }();
         if (packed_only && quant_out != nullptr && shape.size() == 2 &&
             quant_out->count(info.name) != 0 && info.name != "token_embd.weight" &&
             info.name != "output.weight") {

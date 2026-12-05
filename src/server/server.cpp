@@ -23,9 +23,14 @@
 #include "../transformer/llama_model.h"
 #include "../transformer/model.h"
 #include "../transformer/qwen_model.h"
+#include "gen_scheduler.h"
 #include "metrics.h"
 #include "server_internal.h"
 #include "static_files.h"
+
+#ifdef SERIUS_EXPERIMENTAL_RAG
+#include "rag/retriever.h"
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -100,6 +105,61 @@ uint64_t resolve_seed(uint64_t explicit_seed)
     }
     return std::random_device{}();
 }
+
+namespace {
+
+/// Fill a GenParams for the continuous-batching scheduler from the same
+/// request fields the legacy generate_llama/stream_llama path uses.
+GenParams make_gen_params(size_t max_new, float temp, int top_k, float top_p, uint64_t seed,
+                          const std::vector<std::string> &stop, float freq, float pres, int top_logprobs,
+                          bool prepend_bos, bool stream, bool include_usage, uint64_t timeout_ms,
+                          const std::string &req_id, const std::string &model_name)
+{
+    GenParams gp;
+    gp.max_new_tokens = max_new;
+    gp.temperature = temp;
+    gp.top_k = top_k;
+    gp.top_p = top_p;
+    gp.seed = seed;
+    gp.stop = stop;
+    gp.frequency_penalty = freq;
+    gp.presence_penalty = pres;
+    gp.top_logprobs = top_logprobs;
+    gp.prepend_bos = prepend_bos;
+    gp.stream = stream;
+    gp.include_usage = include_usage;
+    gp.timeout_ms = timeout_ms;
+    gp.req_id = req_id;
+    gp.model_name = model_name;
+    return gp;
+}
+
+struct GenSubmitResult
+{
+    bool has_scheduler = false;
+    std::shared_ptr<GenSlot> slot;
+};
+
+/// Submit a LLaMA generation to the model's continuous-batching scheduler.
+/// MUST be called under inference_mutex_ (find_model/lm lifetime). When
+/// `has_scheduler` is true and `slot` is null, the scheduler waiting queue
+/// is full (caller returns 503). When `has_scheduler` is false, the caller
+/// falls back to the legacy generate_llama/stream_llama path. The returned
+/// slot is consumed OUTSIDE inference_mutex_ via gen_slot_result /
+/// gen_slot_stream so concurrent requests actually batch.
+GenSubmitResult llama_gen_submit(LoadedModel *lm, const std::string &prompt, size_t max_new, float temp, int top_k,
+                                 float top_p, uint64_t seed, const std::vector<std::string> &stop, float freq,
+                                 float pres, int top_logprobs, bool prepend_bos, bool stream, bool include_usage,
+                                 uint64_t timeout_ms, const std::string &req_id, const std::string &model_name)
+{
+    if (!lm || !lm->scheduler) return {false, nullptr};
+    auto slot = lm->scheduler->submit(
+        prompt, make_gen_params(max_new, temp, top_k, top_p, seed, stop, freq, pres, top_logprobs, prepend_bos,
+                                stream, include_usage, timeout_ms, req_id, model_name));
+    return {true, std::move(slot)};
+}
+
+}  // namespace
 
 /// body.value() throws nlohmann::json::type_error on a JSON type mismatch
 /// (e.g. "max_tokens": "abc"), which would surface as a 500 via the exception
@@ -293,7 +353,32 @@ LoadedModel Server::load_llama_gguf(const std::string &gguf_path)
     entry.kv_cache = std::make_unique<infer::KVCache>();
 
     maybe_offload_to_gpu(*entry.llama);
+    maybe_create_gen_scheduler(entry);
     return entry;
+}
+
+void Server::maybe_create_gen_scheduler(LoadedModel &entry)
+{
+    if (config_.max_batch > 1 && entry.llama && entry.tokenizer) {
+        entry.scheduler = std::make_unique<LlamaGenScheduler>(
+            *entry.llama, *entry.tokenizer, config_.max_batch, config_.max_waiting, metrics_.get(),
+            config_.slot_timeout_ms);
+        spdlog::info("Continuous batching enabled: max_batch={}, max_waiting={}, slot_timeout_ms={}",
+                     config_.max_batch, config_.max_waiting, config_.slot_timeout_ms);
+        // Honest caveat: batched decode bypasses CUDA graphs and per-slot
+        // KV caches forfeit prefix reuse — measured ~5x slower than the
+        // serial graph path on GPU-resident models (see roadmap F4). The
+        // scheduler still buys latency fairness; fused M×1 kernels are
+        // the pending real win.
+        if (entry.llama->embed_tokens() && entry.llama->embed_tokens()->data.is_gpu()) {
+            spdlog::warn(
+                "--max-batch {} on a GPU-resident model uses eager per-slot decode "
+                "(no CUDA graphs, no shared prefix cache) — expect lower throughput "
+                "than --max-batch 1; batching buys fairness, not speed, until "
+                "fused M×1 kernels land",
+                config_.max_batch);
+        }
+    }
 }
 
 void Server::maybe_offload_to_gpu(model::LLaMAModel &model)
@@ -310,6 +395,18 @@ void Server::maybe_offload_to_gpu(model::LLaMAModel &model)
     const auto mode =
         (config_.gpu_mode == ServerConfig::GpuMode::kCuda) ? infer::LlamaGpuMode::kCuda : infer::LlamaGpuMode::kAuto;
     const auto dec = infer::resolve_llama_gpu(model, mode);
+
+    // --gpu-layers auto (< 0, the default): the full model doesn't fit —
+    // offload the largest leading-layer prefix that does instead of
+    // dropping to CPU. Also covers forced cuda with insufficient VRAM.
+    if (config_.gpu_layers < 0 && dec.fit == infer::LlamaGpuFit::kInsufficientVram) {
+        const size_t n = infer::plan_partial_gpu_layers(model);
+        if (n > 0 && n < model.layers().size() && infer::offload_llama_model_partial(model, n)) {
+            spdlog::info("LLaMA model auto partial offload: {} layers on GPU, rest CPU", n);
+            return;
+        }
+    }
+
     if (!dec.use_gpu) {
         if (dec.fit == infer::LlamaGpuFit::kInsufficientVram) {
             spdlog::warn(
@@ -489,6 +586,7 @@ LoadedModel Server::load_llama_dir(const std::string &model_dir_or_config)
     entry.kv_cache = std::make_unique<infer::KVCache>();
 
     maybe_offload_to_gpu(*entry.llama);
+    maybe_create_gen_scheduler(entry);
     return entry;
 }
 
@@ -601,6 +699,7 @@ void Server::set_llama_model(std::unique_ptr<model::LLaMAModel> model, std::uniq
         entry.tokenizer = std::make_unique<BPETokenizer>();
     }
     entry.kv_cache = std::make_unique<infer::KVCache>();
+    maybe_create_gen_scheduler(entry);
     models_[entry.name] = std::move(entry);
     model_type_ = "llama";
 }
@@ -654,6 +753,32 @@ void Server::setup_routes()
 {
     g_start_time = std::chrono::steady_clock::now();
     server_.set_payload_max_length(kMaxRequestBodyBytes);
+
+#ifdef SERIUS_EXPERIMENTAL_RAG
+    if (config_.rag_enabled) {
+        rag::RAGRetriever::Config rcfg;
+        rcfg.embedding_dim = config_.rag_embedding_dim;
+        rcfg.top_k = config_.rag_top_k;
+        rcfg.similarity_threshold = config_.rag_threshold;
+        rcfg.chunk_size = config_.rag_chunk_size;
+        rcfg.chunk_overlap = config_.rag_chunk_overlap;
+        rcfg.use_hybrid = config_.rag_hybrid;
+        rag_ = std::make_unique<rag::RAGRetriever>(rcfg);
+        if (config_.rag_doc_embed_fn || config_.rag_query_embed_fn) {
+            rag::EmbedFn doc_fn = config_.rag_doc_embed_fn;
+            rag::EmbedFn query_fn = config_.rag_query_embed_fn;
+            rag_->set_embedders(std::move(doc_fn), std::move(query_fn));
+        }
+        if (!config_.rag_index_path.empty() &&
+            std::filesystem::exists(config_.rag_index_path) &&
+            rag_->load_index(config_.rag_index_path)) {
+            spdlog::info("RAG index loaded: {} chunks from {}", rag_->document_ids().size(),
+                         config_.rag_index_path);
+        } else {
+            spdlog::info("RAG enabled (empty index, path={})", config_.rag_index_path);
+        }
+    }
+#endif
 
     // Log handler exceptions and return an OpenAI-style error payload instead
     // of httplib's bare 500 + EXCEPTION_WHAT header.
@@ -898,6 +1023,195 @@ void Server::setup_routes()
         res.set_content(out.dump(), "application/json");
     });
 
+#ifdef SERIUS_EXPERIMENTAL_RAG
+    // ---------------- RAG endpoints (experimental) ----------------
+    // All handlers share rag_mutex_: retrieval mutates nothing but the
+    // injected embedder may not be thread-safe, and index writes must not
+    // interleave with reads.
+
+    // Ingest a document: POST /v1/rag/documents {"id"?, "text", "metadata"?}
+    server_.Post("/v1/rag/documents", [this](const httplib::Request &req,
+                                            httplib::Response &res) {
+        if (!rag_) {
+            res.status = 503;
+            res.set_content(
+                nlohmann::json{{"error", {{"message", "RAG is not enabled on this server"},
+                                             {"type", "rag_unavailable"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body.empty() ? "{}" : req.body);
+        } catch (const std::exception &) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"Invalid JSON\"}}", "application/json");
+            return;
+        }
+        bool types_ok = true;
+        const std::string id = field_or(body, "id", std::string(), types_ok);
+        const std::string text = field_or(body, "text", std::string(), types_ok);
+        const auto meta = field_or(body, "metadata", nlohmann::json::object(), types_ok);
+        if (!types_ok || text.empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"'text' is required\"}}", "application/json");
+            return;
+        }
+        std::string doc_id = id;
+        if (doc_id.empty()) {
+            doc_id = "doc_" + std::to_string(
+                std::hash<std::string>{}(text.substr(0, 256)));
+        }
+        size_t chunks = 0;
+        {
+            std::lock_guard<std::mutex> rlk(rag_mutex_);
+            chunks = rag_->ingest_document(doc_id, text, meta);
+            if (!config_.rag_index_path.empty()) {
+                rag_->save_index(config_.rag_index_path);
+            }
+        }
+        nlohmann::json out;
+        out["id"] = doc_id;
+        out["chunks"] = chunks;
+        res.set_content(out.dump(), "application/json");
+    });
+
+    // List indexed documents: GET /v1/rag/documents
+    server_.Get("/v1/rag/documents", [this](const httplib::Request &,
+                                           httplib::Response &res) {
+        if (!rag_) {
+            res.status = 503;
+            res.set_content(
+                nlohmann::json{{"error", {{"message", "RAG is not enabled on this server"},
+                                             {"type", "rag_unavailable"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
+        std::map<std::string, int> docs;
+        size_t total_chunks = 0;
+        {
+            std::lock_guard<std::mutex> rlk(rag_mutex_);
+            const auto ids = rag_->document_ids();
+            total_chunks = ids.size();
+            for (const auto &cid : ids) {
+                const size_t hash = cid.rfind('#');
+                docs[hash == std::string::npos ? cid : cid.substr(0, hash)]++;
+            }
+        }
+        nlohmann::json out;
+        out["object"] = "list";
+        out["total_chunks"] = total_chunks;
+        out["documents"] = nlohmann::json::array();
+        for (const auto &kv : docs) {
+            out["documents"].push_back({{"id", kv.first}, {"chunks", kv.second}});
+        }
+        res.set_content(out.dump(), "application/json");
+    });
+
+    // Remove a document and its chunks: DELETE /v1/rag/documents/{id}
+    server_.Delete(R"(/v1/rag/documents/([^/]+))",
+                   [this](const httplib::Request &req, httplib::Response &res) {
+                       if (!rag_) {
+                           res.status = 503;
+                           res.set_content(
+                               nlohmann::json{{"error",
+                                               {{"message", "RAG is not enabled on this server"},
+                                                {"type", "rag_unavailable"}}}}
+                                   .dump(),
+                               "application/json");
+                           return;
+                       }
+                       const std::string id = req.matches[1].str();
+                       size_t removed_chunks = 0;
+                       {
+                           std::lock_guard<std::mutex> rlk(rag_mutex_);
+                           const size_t before = rag_->document_ids().size();
+                           rag_->remove_document(id);
+                           const size_t after = rag_->document_ids().size();
+                           removed_chunks = before > after ? (before - after) : 0;
+                           if (!config_.rag_index_path.empty()) {
+                               rag_->save_index(config_.rag_index_path);
+                           }
+                       }
+                       res.set_content(
+                           nlohmann::json{{"removed", id}, {"chunks_removed", removed_chunks}}.dump(),
+                           "application/json");
+                   });
+
+    // Search: POST /v1/rag/query {"query", "top_k"?}
+    server_.Post("/v1/rag/query", [this](const httplib::Request &req,
+                                        httplib::Response &res) {
+        if (!rag_) {
+            res.status = 503;
+            res.set_content(
+                nlohmann::json{{"error", {{"message", "RAG is not enabled on this server"},
+                                             {"type", "rag_unavailable"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body.empty() ? "{}" : req.body);
+        } catch (const std::exception &) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"Invalid JSON\"}}", "application/json");
+            return;
+        }
+        bool types_ok = true;
+        const std::string query = field_or(body, "query", std::string(), types_ok);
+        const int top_k = field_or(body, "top_k", 0, types_ok);
+        if (!types_ok || query.empty() || top_k < 0) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"'query' is required and 'top_k' must be >= 0\"}}",
+                            "application/json");
+            return;
+        }
+        std::vector<rag::SearchResult> results;
+        {
+            std::lock_guard<std::mutex> rlk(rag_mutex_);
+            results = rag_->query(query, top_k);
+        }
+        nlohmann::json out;
+        out["object"] = "list";
+        out["query"] = query;
+        out["data"] = nlohmann::json::array();
+        for (const auto &r : results) {
+            nlohmann::json item;
+            item["id"] = r.id;
+            item["text"] = r.text;
+            item["score"] = r.score;
+            item["metadata"] = r.metadata;
+            out["data"].push_back(std::move(item));
+        }
+        res.set_content(out.dump(), "application/json");
+    });
+
+    // Clear the whole index: POST /v1/rag/clear
+    server_.Post("/v1/rag/clear", [this](const httplib::Request &,
+                                        httplib::Response &res) {
+        if (!rag_) {
+            res.status = 503;
+            res.set_content(
+                nlohmann::json{{"error", {{"message", "RAG is not enabled on this server"},
+                                             {"type", "rag_unavailable"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> rlk(rag_mutex_);
+            rag_->clear();
+            if (!config_.rag_index_path.empty()) {
+                rag_->save_index(config_.rag_index_path);
+            }
+        }
+        res.set_content("{\"cleared\":true}", "application/json");
+    });
+#endif  // SERIUS_EXPERIMENTAL_RAG
+
     server_.Post("/v1/chat/completions", [this](const httplib::Request &req, httplib::Response &res) {
         nlohmann::json body;
         try {
@@ -935,6 +1249,10 @@ void Server::setup_routes()
         const float presence_penalty = field_or(body, "presence_penalty", 0.0f, types_ok);
         const bool want_logprobs = field_or(body, "logprobs", false, types_ok);
         const int top_logprobs_raw = field_or(body, "top_logprobs", 0, types_ok);
+        const int64_t timeout_ms_raw = field_or(body, "timeout_ms", int64_t{0}, types_ok);
+        if (timeout_ms_raw < 0) {
+            types_ok = false;
+        }
         bool include_usage = false;
         if (const auto so = body.find("stream_options"); so != body.end() && so->is_object()) {
             include_usage = field_or(*so, "include_usage", false, types_ok);
@@ -999,8 +1317,6 @@ void Server::setup_routes()
             return;
         }
 
-        const std::string prompt = build_chat_prompt(body, is_chatml);
-
         // Guardrails: reject requests whose user-supplied text matches a
         // blocklisted phrase. Checked on the raw message contents (not the
         // rendered prompt) so ChatML markers can't mask a trigger.
@@ -1052,6 +1368,76 @@ void Server::setup_routes()
             return;
         }
         const int top_logprobs = want_logprobs ? top_logprobs_raw : -1;
+        ResponseFormat response_format;
+        {
+            std::string rf_err;
+            if (!parse_response_format(body, response_format, rf_err)) {
+                res.status = 400;
+                res.set_content(nlohmann::json{{"error",
+                                                {{"message", rf_err}, {"type", "invalid_request_error"}}}}
+                                    .dump(),
+                                "application/json");
+                return;
+            }
+        }
+#ifdef SERIUS_EXPERIMENTAL_RAG
+        // Optional retrieval augmentation: "rag": true, or
+        // "rag": {"enabled": true, "top_k": N}. Retrieved chunks are injected
+        // as a leading system message (or prepended to a bare "prompt").
+        {
+            bool rag_on = false;
+            int rag_top_k = 0;
+            bool rag_bad = false;
+            if (const auto it = body.find("rag"); it != body.end() && !it->is_null()) {
+                if (it->is_boolean()) {
+                    rag_on = it->get<bool>();
+                } else if (it->is_number_integer()) {
+                    rag_on = it->get<int>() != 0;
+                } else if (it->is_object()) {
+                    bool ok = true;
+                    rag_on = field_or(*it, "enabled", true, ok);
+                    rag_top_k = field_or(*it, "top_k", 0, ok);
+                    if (!ok || rag_top_k < 0) rag_bad = true;
+                } else {
+                    rag_bad = true;
+                }
+            }
+            if (rag_bad) {
+                res.status = 400;
+                res.set_content(
+                    "{\"error\":{\"message\":\"invalid 'rag' field\",\"type\":\"invalid_request_error\"}}",
+                    "application/json");
+                return;
+            }
+            if (rag_ && rag_on) {
+                std::string rag_query = extract_last_user_message(req.body);
+                if (rag_query.empty()) {
+                    rag_query = prompt_field;
+                }
+                if (!rag_query.empty()) {
+                    std::string ctx;
+                    {
+                        std::lock_guard<std::mutex> rlk(rag_mutex_);
+                        ctx = rag_->context_block(rag_query, rag_top_k);
+                    }
+                    if (!ctx.empty()) {
+                        const std::string sys_content =
+                            "Contesto recuperato dai documenti locali (citazioni [n]):\n" + ctx;
+                        if (body.contains("messages") && body["messages"].is_array() && !body["messages"].empty()) {
+                            body["messages"].insert(
+                                body["messages"].begin(),
+                                nlohmann::json::object({{"role", "system"}, {"content", sys_content}}));
+                        } else {
+                            std::string p = field_or(body, "prompt", std::string(), types_ok);
+                            body["prompt"] = sys_content + "\n\n" + p;
+                        }
+                    }
+                }
+            }
+        }
+#endif
+
+        const std::string prompt = prompt_with_response_format(body, is_chatml, response_format);
         const size_t max_new = max_new_capped;
         // Reject prompts that exceed the model's context window: without this
         // guard a huge prompt grows the KV cache (and prefill time) without
@@ -1075,6 +1461,7 @@ void Server::setup_routes()
 
         const std::string req_id =
             "chatcmpl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const uint64_t timeout_ms = static_cast<uint64_t>(timeout_ms_raw);
 
         infer::Sampler sampler(temp, top_k, top_p, resolve_seed(seed_field));
 
@@ -1085,23 +1472,46 @@ void Server::setup_routes()
             res.set_chunked_content_provider(
                 "text/event-stream",
                 [this, prompt, max_new, sampler, req_id, requested_model, is_chatml, stop,
-                 include_usage, frequency_penalty, presence_penalty, top_logprobs](size_t offset,
-                                                                                   httplib::DataSink &sink) -> bool {
+                 include_usage, frequency_penalty, presence_penalty, top_logprobs, temp, top_k, top_p,
+                 seed_field, timeout_ms](size_t offset, httplib::DataSink &sink) -> bool {
                     if (offset > 0) {
                         sink.done();
                         return true;
                     }
 
-                    std::lock_guard<std::mutex> lock(inference_mutex_);
+                    std::unique_lock<std::mutex> lock(inference_mutex_);
                     auto t_start = std::chrono::steady_clock::now();
                     metrics_->on_request_start();
 
                     try {
                         LoadedModel *lm = find_model(requested_model);
+                        GenSubmitResult sub;
                         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
-                            stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache, req_id,
-                                         requested_model, sink, metrics_.get(), &lm->cached_token_ids, !is_chatml, stop,
-                                         include_usage, frequency_penalty, presence_penalty, top_logprobs);
+                            sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p,
+                                                   resolve_seed(seed_field), stop, frequency_penalty,
+                                                   presence_penalty, top_logprobs, !is_chatml, true,
+                                                   include_usage, timeout_ms, req_id, requested_model);
+                        }
+                        if (sub.has_scheduler && !sub.slot) {
+                            const std::string err =
+                                "data: " +
+                                nlohmann::json{{"error",
+                                                {{"message", "generation queue is full"},
+                                                 {"type", "server_busy"},
+                                                 {"code", "queue_full"}}}}
+                                    .dump() +
+                                "\n\ndata: [DONE]\n\n";
+                            sink.write(err.data(), err.size());
+                        } else if (sub.slot) {
+                            // Batched path: consume outside inference_mutex_
+                            // so concurrent requests actually overlap.
+                            lock.unlock();
+                            gen_slot_stream(sub.slot, sink);
+                        } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
+                            stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
+                                         req_id, requested_model, sink, metrics_.get(), &lm->cached_token_ids,
+                                         !is_chatml, stop, include_usage, frequency_penalty, presence_penalty,
+                                         top_logprobs);
                         } else if (lm && lm->transformer && lm->tokenizer) {
                             stream_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, req_id,
                                                requested_model, sink, metrics_.get());
@@ -1128,13 +1538,37 @@ void Server::setup_routes()
         }
 
         // Non-streaming
-        std::lock_guard<std::mutex> lock(inference_mutex_);
+        std::unique_lock<std::mutex> lock(inference_mutex_);
         auto t_start = std::chrono::steady_clock::now();
         metrics_->on_request_start();
 
         GenerationResult gen_res;
         LoadedModel *lm = find_model(requested_model);
+        GenSubmitResult sub;
         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
+            sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p, resolve_seed(seed_field), stop,
+                                   frequency_penalty, presence_penalty, top_logprobs, !is_chatml, false, false,
+                                   timeout_ms, "", requested_model);
+        }
+        if (sub.has_scheduler && !sub.slot) {
+            lock.unlock();
+            metrics_->on_request_end(0.0f);
+            res.status = 503;
+            res.set_content(
+                nlohmann::json{{"error",
+                                {{"message", "generation queue is full"},
+                                 {"type", "server_busy"},
+                                 {"code", "queue_full"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
+        const uint64_t wait_ms = timeout_ms > 0 ? timeout_ms : config_.slot_timeout_ms;
+        if (sub.slot) {
+            // Batched path: consume outside inference_mutex_.
+            lock.unlock();
+            gen_res = gen_slot_result(sub.slot, wait_ms);
+        } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             gen_res = generate_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
                                      metrics_.get(), &lm->cached_token_ids, !is_chatml, stop, frequency_penalty,
                                      presence_penalty, top_logprobs);
@@ -1145,8 +1579,57 @@ void Server::setup_routes()
             gen_res = fallback_generation(extract_user_prompt(body));
         }
 
+        // JSON mode: validate the output and retry once with a corrective
+        // suffix when it is not parseable JSON (llama path only — the KV
+        // prefix cache makes the second pass cheap). The batched path may
+        // have released inference_mutex_, so re-acquire it and re-resolve
+        // the model before touching lm again.
+        if (gen_res.finish_reason != "timeout" && gen_res.finish_reason != "cancelled" &&
+            response_format.kind != ResponseFormat::Kind::None &&
+            !json_output_valid(gen_res.text,
+                               response_format.kind == ResponseFormat::Kind::JsonObject)) {
+            GenSubmitResult retry_sub;
+            bool retried = false;
+            {
+                std::lock_guard<std::mutex> relock(inference_mutex_);
+                lm = find_model(requested_model);
+                if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
+                    if (lm->scheduler) {
+                        retry_sub = llama_gen_submit(lm, prompt + json_retry_suffix(is_chatml), max_new, temp,
+                                                     top_k, top_p, resolve_seed(seed_field), stop,
+                                                     frequency_penalty, presence_penalty, top_logprobs,
+                                                     !is_chatml, false, false, timeout_ms, "", requested_model);
+                    } else {
+                        gen_res = generate_llama(*lm->llama, *lm->tokenizer,
+                                                 prompt + json_retry_suffix(is_chatml), max_new, sampler,
+                                                 *lm->kv_cache, metrics_.get(), &lm->cached_token_ids,
+                                                 !is_chatml, stop, frequency_penalty, presence_penalty,
+                                                 top_logprobs);
+                        retried = true;
+                    }
+                }
+            }
+            if (retry_sub.slot) {
+                gen_res = gen_slot_result(retry_sub.slot, wait_ms);
+                retried = true;
+            }
+            (void)retried;
+        }
+
         auto t_end = std::chrono::steady_clock::now();
         metrics_->on_request_end(std::chrono::duration<float>(t_end - t_start).count());
+
+        if (gen_res.finish_reason == "timeout") {
+            res.status = 504;
+            res.set_content(
+                nlohmann::json{{"error",
+                                {{"message", "generation timed out"},
+                                 {"type", "timeout_error"},
+                                 {"code", "timeout"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
 
         // Output-side guardrail: replace blocked completions with a refusal.
         // Streaming responses are not filtered (chunks are already flushed).
@@ -1192,7 +1675,7 @@ void Server::setup_routes()
         }
 
         bool types_ok = true;
-        const std::string prompt = field_or(body, "prompt", std::string(), types_ok);
+        std::string prompt = field_or(body, "prompt", std::string(), types_ok);
         const float temp = field_or(body, "temperature", config_.default_temperature, types_ok);
         const int top_k = field_or(body, "top_k", config_.default_top_k, types_ok);
         const float top_p = field_or(body, "top_p", config_.default_top_p, types_ok);
@@ -1207,6 +1690,10 @@ void Server::setup_routes()
         const float presence_penalty = field_or(body, "presence_penalty", 0.0f, types_ok);
         const bool want_logprobs = field_or(body, "logprobs", false, types_ok);
         const int top_logprobs_raw = field_or(body, "top_logprobs", 0, types_ok);
+        const int64_t timeout_ms_raw = field_or(body, "timeout_ms", int64_t{0}, types_ok);
+        if (timeout_ms_raw < 0) {
+            types_ok = false;
+        }
         if (!types_ok) {
             res.status = 400;
             res.set_content("{\"error\":{\"message\":\"request fields have wrong JSON types\"}}", "application/json");
@@ -1244,6 +1731,21 @@ void Server::setup_routes()
             return;
         }
         const int top_logprobs = want_logprobs ? top_logprobs_raw : -1;
+        ResponseFormat response_format;
+        {
+            std::string rf_err;
+            if (!parse_response_format(body, response_format, rf_err)) {
+                res.status = 400;
+                res.set_content(nlohmann::json{{"error",
+                                                {{"message", rf_err}, {"type", "invalid_request_error"}}}}
+                                    .dump(),
+                                "application/json");
+                return;
+            }
+        }
+        if (response_format.kind != ResponseFormat::Kind::None) {
+            prompt += "\n\n" + response_format.hint;
+        }
         size_t max_new = max_new_raw;
         if (max_new > kMaxNewTokens) {
             max_new = kMaxNewTokens;
@@ -1276,6 +1778,7 @@ void Server::setup_routes()
         }
         const std::string req_id =
             "cmpl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const uint64_t timeout_ms = static_cast<uint64_t>(timeout_ms_raw);
 
         infer::Sampler sampler(temp, top_k, top_p, resolve_seed(seed_field));
 
@@ -1286,28 +1789,60 @@ void Server::setup_routes()
             res.set_chunked_content_provider(
                 "text/event-stream",
                 [this, prompt, max_new, sampler, req_id, requested_model, stop, frequency_penalty,
-                 presence_penalty, top_logprobs](size_t offset, httplib::DataSink &sink) -> bool {
+                 presence_penalty, top_logprobs, temp, top_k, top_p, seed_field, timeout_ms](
+                    size_t offset, httplib::DataSink &sink) -> bool {
                     if (offset > 0) {
                         sink.done();
                         return true;
                     }
 
-                    std::lock_guard<std::mutex> lock(inference_mutex_);
+                    std::unique_lock<std::mutex> lock(inference_mutex_);
                     auto t_start = std::chrono::steady_clock::now();
                     metrics_->on_request_start();
 
-                    LoadedModel *lm = find_model(requested_model);
-                    if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
-                        stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache, req_id,
-                                     requested_model, sink, metrics_.get(), &lm->cached_token_ids, true, stop, false,
-                                     frequency_penalty, presence_penalty, top_logprobs);
-                    } else if (lm && lm->transformer && lm->tokenizer) {
-                        stream_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, req_id,
-                                           requested_model, sink, metrics_.get());
-                    } else {
-                        stream_fallback(
-                            "Serius API is running without a loaded model. Load a model to get live completions.",
-                            req_id, requested_model, sink);
+                    try {
+                        LoadedModel *lm = find_model(requested_model);
+                        GenSubmitResult sub;
+                        if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
+                            sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p,
+                                                   resolve_seed(seed_field), stop, frequency_penalty,
+                                                   presence_penalty, top_logprobs, true, true, false,
+                                                   timeout_ms, req_id, requested_model);
+                        }
+                        if (sub.has_scheduler && !sub.slot) {
+                            const std::string err =
+                                "data: " +
+                                nlohmann::json{{"error",
+                                                {{"message", "generation queue is full"},
+                                                 {"type", "server_busy"},
+                                                 {"code", "queue_full"}}}}
+                                    .dump() +
+                                "\n\ndata: [DONE]\n\n";
+                            sink.write(err.data(), err.size());
+                        } else if (sub.slot) {
+                            lock.unlock();
+                            gen_slot_stream(sub.slot, sink);
+                        } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
+                            stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
+                                         req_id, requested_model, sink, metrics_.get(), &lm->cached_token_ids,
+                                         true, stop, false, frequency_penalty, presence_penalty,
+                                         top_logprobs);
+                        } else if (lm && lm->transformer && lm->tokenizer) {
+                            stream_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler,
+                                               req_id, requested_model, sink, metrics_.get());
+                        } else {
+                            stream_fallback(
+                                "Serius API is running without a loaded model. Load a model to get live "
+                                "completions.",
+                                req_id, requested_model, sink);
+                        }
+                    }
+                    catch (const std::exception &e) {
+                        const std::string err =
+                            "data: " + nlohmann::json{{"error", e.what()}}.dump() + "\n\ndata: [DONE]\n\n";
+                        sink.write(err.data(), err.size());
+                    }
+                    catch (...) {
                     }
 
                     auto t_end = std::chrono::steady_clock::now();
@@ -1318,13 +1853,36 @@ void Server::setup_routes()
             return;
         }
 
-        std::lock_guard<std::mutex> lock(inference_mutex_);
+        std::unique_lock<std::mutex> lock(inference_mutex_);
         auto t_start = std::chrono::steady_clock::now();
         metrics_->on_request_start();
 
         GenerationResult gen_res;
         LoadedModel *lm = find_model(requested_model);
+        GenSubmitResult sub;
         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
+            sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p, resolve_seed(seed_field), stop,
+                                   frequency_penalty, presence_penalty, top_logprobs, true, false, false,
+                                   timeout_ms, "", requested_model);
+        }
+        if (sub.has_scheduler && !sub.slot) {
+            lock.unlock();
+            metrics_->on_request_end(0.0f);
+            res.status = 503;
+            res.set_content(
+                nlohmann::json{{"error",
+                                {{"message", "generation queue is full"},
+                                 {"type", "server_busy"},
+                                 {"code", "queue_full"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
+        const uint64_t wait_ms = timeout_ms > 0 ? timeout_ms : config_.slot_timeout_ms;
+        if (sub.slot) {
+            lock.unlock();
+            gen_res = gen_slot_result(sub.slot, wait_ms);
+        } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             gen_res = generate_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
                                      metrics_.get(), &lm->cached_token_ids, true, stop, frequency_penalty,
                                      presence_penalty, top_logprobs);
@@ -1334,8 +1892,48 @@ void Server::setup_routes()
             gen_res = fallback_generation(prompt);
         }
 
+        // JSON mode: validate + one corrective retry (llama path only).
+        // Re-acquire inference_mutex_ and re-resolve lm — the batched path
+        // may have released it while consuming the slot.
+        if (gen_res.finish_reason != "timeout" && gen_res.finish_reason != "cancelled" &&
+            response_format.kind != ResponseFormat::Kind::None &&
+            !json_output_valid(gen_res.text,
+                               response_format.kind == ResponseFormat::Kind::JsonObject)) {
+            GenSubmitResult retry_sub;
+            {
+                std::lock_guard<std::mutex> relock(inference_mutex_);
+                lm = find_model(requested_model);
+                if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
+                    if (lm->scheduler) {
+                        retry_sub = llama_gen_submit(lm, prompt + json_retry_suffix(false), max_new, temp, top_k,
+                                                     top_p, resolve_seed(seed_field), stop, frequency_penalty,
+                                                     presence_penalty, top_logprobs, true, false, false,
+                                                     timeout_ms, "", requested_model);
+                    } else {
+                        gen_res = generate_llama(*lm->llama, *lm->tokenizer,
+                                                 prompt + json_retry_suffix(false), max_new, sampler,
+                                                 *lm->kv_cache, metrics_.get(), &lm->cached_token_ids, true,
+                                                 stop, frequency_penalty, presence_penalty, top_logprobs);
+                    }
+                }
+            }
+            if (retry_sub.slot) gen_res = gen_slot_result(retry_sub.slot, wait_ms);
+        }
+
         auto t_end = std::chrono::steady_clock::now();
         metrics_->on_request_end(std::chrono::duration<float>(t_end - t_start).count());
+
+        if (gen_res.finish_reason == "timeout") {
+            res.status = 504;
+            res.set_content(
+                nlohmann::json{{"error",
+                                {{"message", "generation timed out"},
+                                 {"type", "timeout_error"},
+                                 {"code", "timeout"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
 
         // Output-side guardrail: replace blocked completions with a refusal.
         // Streaming responses are not filtered (chunks are already flushed).
@@ -1508,6 +2106,14 @@ void Server::handle_metrics(const httplib::Request &req, httplib::Response &res)
         nlohmann::json j;
         j["uptime_seconds"] = uptime_sec;
         j["model_loaded"] = has_model();
+        j["requests_total"] = metrics_->requests_total();
+        j["tokens_generated_total"] = metrics_->tokens_generated();
+        j["active_requests"] = metrics_->active_requests();
+        j["scheduler_running_slots"] = metrics_->scheduler_running();
+        j["scheduler_waiting_slots"] = metrics_->scheduler_waiting();
+        j["requests_cancelled_total"] = metrics_->requests_cancelled();
+        j["requests_timed_out_total"] = metrics_->requests_timed_out();
+        j["requests_rejected_total"] = metrics_->requests_rejected();
         res.set_content(j.dump(), "application/json");
     } else {
         res.set_content(metrics_->prometheus_text(), "text/plain; version=0.0.4; charset=utf-8");

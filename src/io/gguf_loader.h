@@ -100,6 +100,14 @@ struct GGUFWeightStats
 
 GGUFWeightStats gguf_weight_stats(const std::string &path);
 
+/// Decide whether GGUF weights should stay packed-only (no dense FP32
+/// copies of the 2D projection weights). SERIUS_GGUF_PACKED_ONLY=1 forces
+/// it on, =0 forces it off; when unset the decision is automatic: packed
+/// mode engages when the ~4 B/param FP32 footprint would exceed ~40% of
+/// total physical RAM (deterministic across the loader's two call sites).
+/// Returns false for unreadable files.
+bool gguf_packed_only_for(const std::string &path);
+
 std::optional<GGUFTensorInfo> get_tensor_info(const std::string &path, const std::string &tensor_name);
 
 std::unordered_map<std::string, core::Tensor> load_all_tensors(
@@ -124,6 +132,11 @@ quant::QuantWeight quant_weight_q4k_to_q41(const quant::QuantWeight &w);
 /// used when row-fusion requires a uniform quant type (e.g. Q8_0 v fused
 /// with Q4_1 q/k). Returns an invalid QuantWeight on mismatch.
 quant::QuantWeight quant_weight_q80_to_q41(const quant::QuantWeight &w);
+
+/// Convert a native-Q8_0 QuantWeight into an equivalent Q4_0 QuantWeight —
+/// used by SERIUS_REQUANT=q40 load-time requantization of layer weights.
+/// Returns an invalid QuantWeight on mismatch.
+quant::QuantWeight quant_weight_q80_to_q40(const quant::QuantWeight &w);
 
 /// True when `w`'s packed bytes can be expanded to dense FP32 by
 /// dequantize_quant_weight_dense (Q4_0/Q4_1/Q8_0/Q4_K/Q5_K GGUF row

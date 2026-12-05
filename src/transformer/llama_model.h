@@ -40,7 +40,8 @@ class LLaMABlock
 {
    public:
     LLaMABlock(const LLamaConfig &config,
-               const distributed::DistributedTopology &topology = distributed::DistributedTopology::single_node());
+               const distributed::DistributedTopology &topology = distributed::DistributedTopology::single_node(),
+               bool defer_dense_params = false);
     ~LLaMABlock();
 
     core::autograd::Node *forward(core::autograd::Node *input, size_t pos_offset = 0) const;
@@ -96,8 +97,14 @@ class LLaMABlock
 class LLaMAModel
 {
    public:
-    explicit LLaMAModel(const LLamaConfig &config, const distributed::DistributedTopology &topology =
-                                                       distributed::DistributedTopology::single_node());
+    /// defer_dense_params: allocate the big projection params empty — the
+    /// GGUF packed-only loader fills the packed QuantWeights instead, so the
+    /// ~4 B/param FP32 copies are never needed. Inference-only; do NOT use
+    /// for training or dense (safetensors) weight loads.
+    explicit LLaMAModel(const LLamaConfig &config,
+                        const distributed::DistributedTopology &topology =
+                            distributed::DistributedTopology::single_node(),
+                        bool defer_dense_params = false);
     ~LLaMAModel();
 
     /// Forward: token_ids (shape [seq_len]) -> logits [seq_len, vocab_size].

@@ -544,6 +544,62 @@ static core::Tensor proj_dense(const core::autograd::Node *proj, const quant::Qu
     return core::Tensor(scratch.data(), {in_dim, out_dim});
 }
 
+/// Batched quantized projection for seq_len > 1: dequantizes the packed
+/// weight ONCE into an [out,in] FP32 scratch, then evaluates
+/// C[M,out] = X[M,in] @ W[out,in]^T via the transposed formulation
+/// (W @ X^T)^T so the existing GEMM kernels apply without materializing a
+/// transposed weight copy (proj_dense's scalar [in][out] transpose is far
+/// too slow on packed-only GGUF suffixes). X is {M,in} row-major, out is
+/// {M,out} row-major. Returns false when the weight type/dims are
+/// unsupported or the prompt is too long for the scratch budget.
+static bool proj_quant_gemm(const quant::QuantWeight &qw, const float *x, float *out, size_t M, size_t in_dim,
+                            size_t out_dim)
+{
+    if (M == 0 || !io::quant_weight_dequantizable(qw) || qw.in != in_dim || qw.out != out_dim) {
+        return false;
+    }
+    const size_t N = out_dim;
+    const size_t K = in_dim;
+    // Pad M to a multiple of 16 so the SIMD GEMM boundary path stays vectorized.
+    const size_t mp = (M + 15) & ~size_t(15);
+    // Cap the K*mp transpose scratch (~512 MiB) for very long prompts.
+    if (K * mp > (size_t(512) * 1024 * 1024) / sizeof(float)) {
+        return false;
+    }
+    thread_local std::vector<float> w_scratch, at_scratch, ct_scratch;
+    const size_t w_elems = N * K;
+    if (w_scratch.size() < w_elems) {
+        w_scratch.resize(w_elems);
+    }
+    if (!io::dequantize_quant_weight_dense(qw, w_scratch.data())) {
+        return false;
+    }
+    // At[k,m] = X[m,k] (padded), Ct = W @ At  =>  Ct[n,m] = C[m,n].
+    at_scratch.assign(K * mp, 0.0f);
+    ct_scratch.assign(N * mp, 0.0f);
+    for (size_t k = 0; k < K; ++k) {
+        float *dst = at_scratch.data() + k * mp;
+        for (size_t m = 0; m < M; ++m) {
+            dst[m] = x[m * K + k];
+        }
+    }
+    const core::blas::CpuInfo info = core::blas::get_cpu_info();
+    if (info.has_avx512f) {
+        core::blas::matmul_avx512(w_scratch.data(), at_scratch.data(), ct_scratch.data(), N, mp, K, K, mp, mp);
+    } else if (info.has_avx2) {
+        core::blas::matmul_avx2(w_scratch.data(), at_scratch.data(), ct_scratch.data(), N, mp, K, K, mp, mp);
+    } else {
+        core::blas::matmul_scalar(w_scratch.data(), at_scratch.data(), ct_scratch.data(), N, mp, K, K, mp, mp);
+    }
+    for (size_t m = 0; m < M; ++m) {
+        float *dst = out + m * N;
+        for (size_t n = 0; n < N; ++n) {
+            dst[n] = ct_scratch[n * mp + m];
+        }
+    }
+    return true;
+}
+
 /**
  * @brief Computes Q, K, and V projections and applies RoPE.
  */
@@ -571,15 +627,40 @@ static void compute_qkv_rope(const model::LLaMABlock *block, const Tensor &norme
         std::memcpy(key_buf.data(), qkv_tmp.data() + local_hidden_dim, local_kv_dim * sizeof(float));
         std::memcpy(value_buf.data(), qkv_tmp.data() + local_hidden_dim + local_kv_dim, local_kv_dim * sizeof(float));
     } else {
-        thread_local std::vector<float> dq_scratch, dq_hf;
-        const size_t q_out = query_buf.shape()[1];
-        const size_t kv_out = key_buf.shape()[1];
-        core::blas::matmul(normed_tensor, proj_dense(block->q_proj.get(), block->q_w, hidden_dim, q_out, dq_scratch, dq_hf),
-                           query_buf);
-        core::blas::matmul(normed_tensor, proj_dense(block->k_proj.get(), block->k_w, hidden_dim, kv_out, dq_scratch, dq_hf),
-                           key_buf);
-        core::blas::matmul(normed_tensor, proj_dense(block->v_proj.get(), block->v_w, hidden_dim, kv_out, dq_scratch, dq_hf),
-                           value_buf);
+        // Batched packed path (seq_len > 1): one dequant + one GEMM for the
+        // fused QKV projection — used by the CPU suffix of partial offload
+        // and packed-only GGUF models.
+        bool qkv_done = false;
+        if (seq_len > 1 && block->qkv_w.valid() && block->qkv_w.in == hidden_dim &&
+            block->qkv_w.out == qkv_total) {
+            thread_local std::vector<float> qkv_out;
+            qkv_out.resize(seq_len * qkv_total);
+            if (proj_quant_gemm(block->qkv_w, normed_tensor.data(), qkv_out.data(), seq_len, hidden_dim,
+                                qkv_total)) {
+                for (size_t r = 0; r < seq_len; ++r) {
+                    const float *src = qkv_out.data() + r * qkv_total;
+                    std::memcpy(query_buf.data() + r * local_hidden_dim, src, local_hidden_dim * sizeof(float));
+                    std::memcpy(key_buf.data() + r * local_kv_dim, src + local_hidden_dim, local_kv_dim * sizeof(float));
+                    std::memcpy(value_buf.data() + r * local_kv_dim, src + local_hidden_dim + local_kv_dim,
+                                local_kv_dim * sizeof(float));
+                }
+                qkv_done = true;
+            }
+        }
+        if (!qkv_done) {
+            thread_local std::vector<float> dq_scratch, dq_hf;
+            const size_t q_out = query_buf.shape()[1];
+            const size_t kv_out = key_buf.shape()[1];
+            core::blas::matmul(normed_tensor,
+                               proj_dense(block->q_proj.get(), block->q_w, hidden_dim, q_out, dq_scratch, dq_hf),
+                               query_buf);
+            core::blas::matmul(normed_tensor,
+                               proj_dense(block->k_proj.get(), block->k_w, hidden_dim, kv_out, dq_scratch, dq_hf),
+                               key_buf);
+            core::blas::matmul(normed_tensor,
+                               proj_dense(block->v_proj.get(), block->v_w, hidden_dim, kv_out, dq_scratch, dq_hf),
+                               value_buf);
+        }
     }
 
     // Q/K/V projection biases (Qwen2/Qwen2.5 have large ones; zero elsewhere).
@@ -1090,6 +1171,11 @@ static void llama_attention_layer_cpu(const model::LLaMABlock *block, float *hid
         if (p) {
             prof::acc().g_o += prof::now() - t0;
         }
+    } else if (seq_len > 1 && block->o_w.valid() && block->o_w.in == local_hidden_dim &&
+               block->o_w.out == hidden_dim &&
+               proj_quant_gemm(block->o_w, attention_out.data(), attention_proj.data(), seq_len, local_hidden_dim,
+                               hidden_dim)) {
+        // Batched packed path: dequantize o_w once, GEMM over all positions.
     } else {
         thread_local std::vector<float> dq_scratch, dq_hf;
         core::blas::matmul(attention_out,
@@ -1147,15 +1233,35 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
         std::memcpy(gate_buf.data(), gu_tmp.data(), intermediate_dim * sizeof(float));
         std::memcpy(up_buf.data(), gu_tmp.data() + intermediate_dim, intermediate_dim * sizeof(float));
     } else {
-        thread_local std::vector<float> dq_scratch, dq_hf;
-        core::blas::matmul(normed_tensor,
-                           proj_dense(block->gate_proj.get(), block->gate_w, hidden_dim, intermediate_dim, dq_scratch,
-                                      dq_hf),
-                           gate_buf);
-        core::blas::matmul(normed_tensor,
-                           proj_dense(block->up_proj.get(), block->up_w, hidden_dim, intermediate_dim, dq_scratch,
-                                      dq_hf),
-                           up_buf);
+        // Batched packed path (seq_len > 1): one dequant + one GEMM for the
+        // fused gate+up projection.
+        bool gu_done = false;
+        if (seq_len > 1 && block->gate_up_w.valid() && block->gate_up_w.in == hidden_dim &&
+            block->gate_up_w.out == 2 * intermediate_dim) {
+            thread_local std::vector<float> gu_out;
+            gu_out.resize(seq_len * 2 * intermediate_dim);
+            if (proj_quant_gemm(block->gate_up_w, normed_tensor.data(), gu_out.data(), seq_len, hidden_dim,
+                                2 * intermediate_dim)) {
+                for (size_t r = 0; r < seq_len; ++r) {
+                    const float *src = gu_out.data() + r * 2 * intermediate_dim;
+                    std::memcpy(gate_buf.data() + r * intermediate_dim, src, intermediate_dim * sizeof(float));
+                    std::memcpy(up_buf.data() + r * intermediate_dim, src + intermediate_dim,
+                                intermediate_dim * sizeof(float));
+                }
+                gu_done = true;
+            }
+        }
+        if (!gu_done) {
+            thread_local std::vector<float> dq_scratch, dq_hf;
+            core::blas::matmul(normed_tensor,
+                               proj_dense(block->gate_proj.get(), block->gate_w, hidden_dim, intermediate_dim,
+                                          dq_scratch, dq_hf),
+                               gate_buf);
+            core::blas::matmul(normed_tensor,
+                               proj_dense(block->up_proj.get(), block->up_w, hidden_dim, intermediate_dim, dq_scratch,
+                                          dq_hf),
+                               up_buf);
+        }
     }
     if (prof) {
         prof::acc().mlp_gu += prof::now() - t_rms1;
@@ -1224,6 +1330,9 @@ Tensor llama_forward_cuda_last(const model::LLaMAModel &model, const Tensor &tok
 Tensor llama_forward_single_token_cuda(const model::LLaMAModel &model, int token_id, size_t pos, KVCache *cache);
 Tensor llama_forward_single_token_cuda_prefix(const model::LLaMAModel &model, int token_id, size_t pos, KVCache *cache,
                                               size_t n_gpu_layers, float *hidden_out, size_t hidden_size);
+bool llama_forward_single_token_cuda_prefix_graph(const model::LLaMAModel &model, int token_id, size_t pos,
+                                                  KVCache *cache, size_t n_gpu_layers, float *hidden_out,
+                                                  size_t hidden_out_size);
 bool llama_cuda_prefix_batched_ready(const model::LLaMAModel &model, size_t n_gpu_layers);
 bool llama_cuda_prefix_batched_fresh(const KVCache *cache);
 Tensor llama_forward_cuda_prefix_batched(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache,
@@ -1495,16 +1604,44 @@ static Tensor llama_forward_partial_prefill_last(const model::LLaMAModel &model,
         !llama_cuda_prefix_batched_fresh(cache)) {
         return Tensor({0});
     }
-    // The CPU suffix batched path runs dense GEMMs: proj_dense dequantizes
-    // packed weights on EVERY call, which is far slower than the per-token
-    // packed matvec_q fallback when SERIUS_GGUF_PACKED_ONLY released the
-    // dense FP32 copies. Require dense weights on every suffix layer.
+    // The CPU suffix batched path needs every projection to have EITHER a
+    // dense FP32 Node copy (proj_dense) OR a dequantizable packed
+    // QuantWeight with matching dims (proj_quant_gemm — one dequant + one
+    // GEMM per projection, no per-call transpose). Require one of the two
+    // on every suffix layer.
+    const auto &gcfg = model.config();
+    const size_t g_hidden = gcfg.hidden_size;
+    const size_t g_tp = static_cast<size_t>(model.topology().tp_size);
+    const size_t g_head_dim = g_hidden / gcfg.num_attention_heads;
+    const size_t g_local_hidden = (gcfg.num_attention_heads / g_tp) * g_head_dim;
+    const size_t g_local_kv = (gcfg.num_key_value_heads / g_tp) * g_head_dim;
+    const size_t g_qkv_total = g_local_hidden + 2 * g_local_kv;
+    const size_t g_inter = gcfg.intermediate_size / g_tp;
+    const auto dense_or_quant = [](const core::autograd::Node *n, size_t in_dim, size_t out_dim) {
+        return n != nullptr && n->data.size() == in_dim * out_dim;
+    };
     for (size_t i = ngpu; i < total; ++i) {
         const auto &blk = model.layers()[i];
-        const bool dense_ok = blk->q_proj != nullptr && blk->q_proj->data.size() > 0 &&
-                              blk->gate_proj != nullptr && blk->gate_proj->data.size() > 0 &&
-                              blk->down_proj != nullptr && blk->down_proj->data.size() > 0;
-        if (!dense_ok) {
+        const bool qkv_ok =
+            (dense_or_quant(blk->q_proj.get(), g_hidden, g_local_hidden) &&
+             dense_or_quant(blk->k_proj.get(), g_hidden, g_local_kv) &&
+             dense_or_quant(blk->v_proj.get(), g_hidden, g_local_kv)) ||
+            (blk->qkv_w.valid() && blk->qkv_w.in == g_hidden && blk->qkv_w.out == g_qkv_total &&
+             io::quant_weight_dequantizable(blk->qkv_w));
+        const bool o_ok =
+            dense_or_quant(blk->o_proj.get(), g_local_hidden, g_hidden) ||
+            (blk->o_w.valid() && blk->o_w.in == g_local_hidden && blk->o_w.out == g_hidden &&
+             io::quant_weight_dequantizable(blk->o_w));
+        const bool gu_ok =
+            (dense_or_quant(blk->gate_proj.get(), g_hidden, g_inter) &&
+             dense_or_quant(blk->up_proj.get(), g_hidden, g_inter)) ||
+            (blk->gate_up_w.valid() && blk->gate_up_w.in == g_hidden && blk->gate_up_w.out == 2 * g_inter &&
+             io::quant_weight_dequantizable(blk->gate_up_w));
+        const bool down_ok =
+            dense_or_quant(blk->down_proj.get(), g_inter, g_hidden) ||
+            (blk->down_w.valid() && blk->down_w.in == g_inter && blk->down_w.out == g_hidden &&
+             io::quant_weight_dequantizable(blk->down_w));
+        if (!(qkv_ok && o_ok && gu_ok && down_ok)) {
             return Tensor({0});
         }
     }
@@ -1530,7 +1667,9 @@ static Tensor llama_forward_single_token_partial(const model::LLaMAModel &model,
     std::vector<float> hbuf(hidden_dim, 0.0f);
     // Returns an empty tensor by design: it emits the hidden state via hbuf.
     // CUDA errors throw — there is no silent wrong-result path.
-    llama_forward_single_token_cuda_prefix(model, token_id, pos, cache, n_gpu, hbuf.data(), hidden_dim);
+    if (!llama_forward_single_token_cuda_prefix_graph(model, token_id, pos, cache, n_gpu, hbuf.data(), hidden_dim)) {
+        llama_forward_single_token_cuda_prefix(model, token_id, pos, cache, n_gpu, hbuf.data(), hidden_dim);
+    }
     return llama_forward_suffix_cpu(model, hbuf.data(), pos, cache, n_gpu);
 }
 #endif  // SERIUS_USE_CUDA
@@ -1665,6 +1804,50 @@ Tensor llama_forward_single_token(const model::LLaMAModel &model, int token_id, 
         prof::report();
     }
     return logits;
+}
+
+std::vector<Tensor> llama_decode_batch(const model::LLaMAModel &model, const std::vector<int> &token_ids,
+                                       const std::vector<size_t> &positions, std::vector<KVCache *> &caches)
+{
+    // v1 correctness-first: each sequence decodes through its own KVCache.
+    // CUDA graphs are single-context (they embed one cache's KV pointers
+    // and recapture on instance_id change) — with M caches they would
+    // thrash, so the batch path always takes the EAGER GPU decoders.
+    // This API is the contract the server scheduler codes against; fused
+    // M×1 kernels land in a later phase.
+    const size_t m = token_ids.size();
+    SERIUS_CHECK(positions.size() == m && caches.size() == m,
+                 "llama_decode_batch: token_ids/positions/caches size mismatch");
+    std::vector<Tensor> out;
+    out.reserve(m);
+#ifdef SERIUS_USE_CUDA
+    const size_t ngpu = partial_gpu_layers(model);
+    const bool gpu_model = model.embed_tokens() && model.embed_tokens()->data.is_gpu();
+    if (ngpu == 0 && !gpu_model) {
+        for (size_t i = 0; i < m; ++i) {
+            out.push_back(llama_forward_single_token(model, token_ids[i], positions[i], caches[i]));
+        }
+        return out;
+    }
+    const size_t hidden_dim = model.config().hidden_size;
+    for (size_t i = 0; i < m; ++i) {
+        if (ngpu > 0) {
+            // Same as llama_forward_single_token_partial minus the graph.
+            std::vector<float> hbuf(hidden_dim, 0.0f);
+            llama_forward_single_token_cuda_prefix(model, token_ids[i], positions[i], caches[i], ngpu,
+                                                  hbuf.data(), hidden_dim);
+            out.push_back(llama_forward_suffix_cpu(model, hbuf.data(), positions[i], caches[i], ngpu));
+        } else {
+            out.push_back(llama_forward_single_token_cuda(model, token_ids[i], positions[i], caches[i]));
+        }
+    }
+    return out;
+#else
+    for (size_t i = 0; i < m; ++i) {
+        out.push_back(llama_forward_single_token(model, token_ids[i], positions[i], caches[i]));
+    }
+    return out;
+#endif
 }
 
 }  // namespace infer

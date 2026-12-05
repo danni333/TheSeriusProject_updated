@@ -102,13 +102,13 @@ TEST_F(LLaMAInferenceCUDATest, PrefillParity) {
     // Cross-device parity on last-position logits: CPU may take the per-token
     // fallback ([1, vocab]) while GPU runs batched prefill ([seq, vocab]).
     // FP32 accumulation order differs between GPU parallel reductions and CPU
-    // sequential FMA chains across multiple layers.
-    // Tolerance of 0.15 covers expected numerical drift for 2-layer FP32 inference.
+    // sequential FMA chains across multiple layers; observed drift is ~1e-5,
+    // so 0.05 still leaves 3 orders of magnitude of headroom.
     const auto cpu_last = last_position_logits(cpu_logits);
     const auto gpu_last = last_position_logits(gpu_logits);
     ASSERT_EQ(cpu_last.size(), gpu_last.size());
     for (size_t i = 0; i < cpu_last.size(); ++i) {
-        EXPECT_NEAR(cpu_last[i], gpu_last[i], 0.15f);
+        EXPECT_NEAR(cpu_last[i], gpu_last[i], 0.05f);
     }
 }
 
@@ -141,7 +141,8 @@ TEST_F(LLaMAInferenceCUDATest, PrefillThenDecodeParity) {
             max_diff = std::max(max_diff, static_cast<double>(std::fabs(lg[i] - cpu_logits[step][i])));
         }
         std::cerr << "[decode step " << step << "] max_diff=" << max_diff << "\n";
-        EXPECT_LT(max_diff, 0.5);
+        // Observed drift is ~1e-6; 1e-3 still allows 1000x headroom.
+        EXPECT_LT(max_diff, 1e-3);
     }
 }
 
@@ -151,23 +152,30 @@ TEST_F(LLaMAInferenceCUDATest, SingleTokenWithKVCacheParity) {
     randomize_model(model);
 
     int token_id = 42;
-    size_t pos = 5;
-    
+    const size_t pos = 5;
+
+    // Realistic decode flow: prefill positions 0..pos-1, then decode at pos.
+    // Calling single_token(pos=5) on an EMPTY cache is not representative —
+    // the CPU path appends at current_len while the GPU path honours pos,
+    // so the two caches would legitimately disagree on row placement.
+    Tensor prefix_ids({pos});
+    for (size_t i = 0; i < pos; ++i) prefix_ids[i] = static_cast<float>(10 + i);
+
     // CPU with Cache
     model.set_device(hal::DeviceType::CPU);
     serius::infer::KVCache cpu_cache;
-    // Cache is auto-initialized by llama_forward_single_token if empty, 
-    // but the CPU/GPU parity requires consistent initialization.
+    llama_forward_inference(model, prefix_ids, &cpu_cache);
     Tensor cpu_logits = llama_forward_single_token(model, token_id, pos, &cpu_cache);
 
     // GPU with Cache
     model.set_device(hal::DeviceType::CUDA);
     serius::infer::KVCache gpu_cache;
+    llama_forward_inference(model, prefix_ids, &gpu_cache);
     Tensor gpu_logits = llama_forward_single_token(model, token_id, pos, &gpu_cache);
 
     // Compare logits — same tolerance rationale as PrefillParity
     for (size_t i = 0; i < cpu_logits.size(); ++i) {
-        EXPECT_NEAR(cpu_logits[i], gpu_logits[i], 0.15f);
+        EXPECT_NEAR(cpu_logits[i], gpu_logits[i], 0.05f);
     }
     
     // Compare caches
@@ -181,8 +189,8 @@ TEST_F(LLaMAInferenceCUDATest, SingleTokenWithKVCacheParity) {
         size_t head_dim = cfg.hidden_size / cfg.num_attention_heads;
         size_t kv_dim = cfg.num_key_value_heads * head_dim;
         for (size_t i = 0; i < (pos + 1) * kv_dim; ++i) {
-            EXPECT_NEAR(cl.k[i], gl.k[i], 0.15f);
-            EXPECT_NEAR(cl.v[i], gl.v[i], 0.15f);
+            EXPECT_NEAR(cl.k[i], gl.k[i], 0.05f) << "layer " << l << " k idx " << i;
+            EXPECT_NEAR(cl.v[i], gl.v[i], 0.05f) << "layer " << l << " v idx " << i;
         }
     }
 }
@@ -255,8 +263,12 @@ TEST_F(LLaMAInferenceCUDATest, GqaBf16PrefillParity) {
     }
     std::cerr << "[bf16-gqa] max_diff=" << max_diff << " cpu_argmax=" << cpu_am
               << " gpu_argmax=" << gpu_am << " cpu_max=" << cpu_mx << " gpu_max=" << gpu_mx << "\n";
-    // BF16 should preserve ranking reasonably; allow drift but not collapse.
-    EXPECT_LT(max_diff, 2.0);
+    // BF16 weights introduce real (but small) drift: observed max_diff is
+    // ~1e-3 on logits of magnitude ~0.2. Require both a tight bound and that
+    // CPU/GPU agree on the argmax token — a swapped ranking is a real bug
+    // even when absolute drift looks small.
+    EXPECT_LT(max_diff, 0.05);
+    EXPECT_EQ(cpu_am, gpu_am) << "BF16 parity flipped the argmax token";
 }
 
 TEST_F(LLaMAInferenceCUDATest, GqaFp16PrefillParity) {
@@ -310,12 +322,15 @@ TEST_F(LLaMAInferenceCUDATest, GqaFp16PrefillParity) {
     std::cerr << "[fp16-gqa] nan=" << nan_count << "/" << gpu_last.size()
               << " max_diff=" << max_diff << "\n";
     EXPECT_EQ(nan_count, 0u);
+    // FP16 weights: observed drift ~2.5e-4; bound at 0.02 keeps ~80x headroom
+    // while still catching a broken cast/matmul path.
+    EXPECT_LT(max_diff, 0.02);
 }
 
 // Diagnostic: does the batched prefill (seq_len > 1 in one forward) produce
 // the same KV cache and last-position logits as the sequential
-// single-token path? Run with SERIUS_PREFILL_BATCH=1 so
-// llama_forward_inference takes the batched branch for dense models.
+// single-token path? Run with SERIUS_PREFILL_BATCH_CPU=1 so
+// llama_forward_inference takes the CPU batched branch for dense models.
 TEST_F(LLaMAInferenceCUDATest, BatchedVsSequentialPrefill) {
     LLamaConfig cfg = get_test_config();
     LLaMAModel model(cfg);
@@ -334,7 +349,7 @@ TEST_F(LLaMAInferenceCUDATest, BatchedVsSequentialPrefill) {
         seq_last = llama_forward_single_token(model, static_cast<int>(token_ids[i]), i, &seq_cache);
     }
 
-    // Batched path (requires SERIUS_PREFILL_BATCH=1 for dense models).
+    // Batched path (requires SERIUS_PREFILL_BATCH_CPU=1 for dense models).
     serius::infer::KVCache batch_cache;
     Tensor batch_logits = llama_forward_inference(model, token_ids, &batch_cache);
     ASSERT_EQ(batch_logits.shape()[0], seq_len);
@@ -349,6 +364,9 @@ TEST_F(LLaMAInferenceCUDATest, BatchedVsSequentialPrefill) {
                                           batch_cache.layers[0].k[5 * kv_dim + d])));
     }
     std::cerr << "[batched-vs-seq] K[0][5] max_diff=" << k_max_diff << "\n";
+    // Same math, same device, different traversal order: drift must stay at
+    // fp32 accumulation level (~1e-8 observed), not attention-scale.
+    EXPECT_LT(k_max_diff, 1e-4);
 
     // Compare last-row logits.
     double logit_max_diff = 0.0;
@@ -357,11 +375,11 @@ TEST_F(LLaMAInferenceCUDATest, BatchedVsSequentialPrefill) {
             static_cast<double>(std::fabs(seq_last[v] - batch_logits[(seq_len - 1) * vocab + v])));
     }
     std::cerr << "[batched-vs-seq] last-logits max_diff=" << logit_max_diff << "\n";
-    EXPECT_LT(logit_max_diff, 0.5);
+    EXPECT_LT(logit_max_diff, 1e-4);
 }
 
 // Diagnostic on a REAL GGUF: does batched prefill match sequential decode?
-// Requires SERIUS_PREFILL_BATCH=1 and the model file on disk.
+// Requires SERIUS_PREFILL_BATCH_CPU=1 and the model file on disk.
 TEST(LLaMARealGGUFTest, BatchedVsSequentialRealModel) {
     const char *env_path = nullptr;
     size_t env_len = 0;
@@ -565,12 +583,78 @@ TEST_F(LLaMAInferenceCUDATest, CudaDecodeHooksFire) {
               static_cast<int>(cfg.num_hidden_layers * cfg.num_attention_heads));
 }
 
+TEST_F(LLaMAInferenceCUDATest, DecodeBatchMatchesSerial) {
+    // llama_decode_batch must produce the same logits as calling
+    // llama_forward_single_token per sequence — it is the contract the
+    // continuous-batching scheduler relies on. Two identical cache pairs
+    // on the same model: one decoded serially, one via decode_batch.
+    LLamaConfig cfg = get_test_config();
+    LLaMAModel model(cfg);
+    randomize_model(model);
+    model.set_device(hal::DeviceType::CPU);
+
+    constexpr size_t kSeq = 6;
+    constexpr int kSteps = 4;
+    constexpr int kBatch = 3;
+
+    std::vector<std::vector<KVCache>> cache_pairs(2, std::vector<KVCache>(kBatch));
+    std::vector<std::vector<int>> prompts(kBatch, std::vector<int>(kSeq));
+    for (int s = 0; s < kBatch; ++s) {
+        for (size_t i = 0; i < kSeq; ++i) {
+            prompts[s][i] = static_cast<int>((i * 7 + s * 13) % cfg.vocab_size);
+        }
+        for (int p = 0; p < 2; ++p) {
+            Tensor ids({kSeq});
+            for (size_t i = 0; i < kSeq; ++i) {
+                ids[i] = static_cast<float>(prompts[s][i]);
+            }
+            llama_forward_inference(model, ids, &cache_pairs[p][s]);
+        }
+    }
+
+    std::vector<int> cur_token(kBatch);
+    std::vector<size_t> cur_pos(kBatch, kSeq);
+    for (int s = 0; s < kBatch; ++s) {
+        cur_token[s] = (11 + s * 5) % cfg.vocab_size;
+    }
+
+    for (int step = 0; step < kSteps; ++step) {
+        // Serial reference on cache_pairs[0].
+        std::vector<Tensor> serial;
+        for (int s = 0; s < kBatch; ++s) {
+            serial.push_back(
+                llama_forward_single_token(model, cur_token[s], cur_pos[s], &cache_pairs[0][s]));
+        }
+        // Batched on cache_pairs[1].
+        std::vector<KVCache *> batch_ptrs;
+        for (int s = 0; s < kBatch; ++s) {
+            batch_ptrs.push_back(&cache_pairs[1][s]);
+        }
+        auto batched = llama_decode_batch(model, cur_token, cur_pos, batch_ptrs);
+
+        ASSERT_EQ(batched.size(), static_cast<size_t>(kBatch));
+        for (int s = 0; s < kBatch; ++s) {
+            ASSERT_EQ(batched[s].size(), serial[s].size());
+            for (size_t v = 0; v < batched[s].size(); ++v) {
+                EXPECT_FLOAT_EQ(batched[s][v], serial[s][v]) << "seq " << s << " step " << step
+                                                             << " vocab " << v;
+            }
+        }
+
+        for (int s = 0; s < kBatch; ++s) {
+            ++cur_pos[s];
+            cur_token[s] = (cur_token[s] + 3 + step) % cfg.vocab_size;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
-    // These tests exercise the batched prefill path; it is opt-in at runtime.
+    // These tests exercise the CPU batched prefill path; it is opt-in at
+    // runtime (ctest also sets it via ENVIRONMENT in tests/CMakeLists.txt).
 #ifdef _WIN32
-    _putenv("SERIUS_PREFILL_BATCH=1");
+    _putenv("SERIUS_PREFILL_BATCH_CPU=1");
 #else
-    setenv("SERIUS_PREFILL_BATCH", "1", 1);
+    setenv("SERIUS_PREFILL_BATCH_CPU", "1", 1);
 #endif
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

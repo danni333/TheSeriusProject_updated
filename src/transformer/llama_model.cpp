@@ -32,10 +32,17 @@ namespace {
 /**
  * @brief Creates a parameter node with zeros.
  */
-std::unique_ptr<Node> make_param(const std::vector<size_t> &shape, const std::string &param_name)
+std::unique_ptr<Node> make_param(const std::vector<size_t> &shape, const std::string &param_name,
+                                 bool defer_alloc = false)
 {
-    Tensor tensor_data(shape);
-    tensor_data.zeros();
+    // defer_alloc: leave the tensor empty — used by packed-only GGUF loads
+    // where the dense FP32 projection copy is never needed (decode runs on
+    // the packed QuantWeight). Saves ~4 B/param of peak host RAM, which is
+    // what makes >~6B models loadable on 24 GB machines.
+    Tensor tensor_data = defer_alloc ? Tensor() : Tensor(shape);
+    if (!defer_alloc) {
+        tensor_data.zeros();
+    }
     // Inference-only model: skip the grad buffer Node would otherwise
     // allocate at param size — it doubles host RAM for zero benefit
     // (LLaMAModel is never trained through the autograd Trainer).
@@ -48,7 +55,8 @@ std::unique_ptr<Node> make_param(const std::vector<size_t> &shape, const std::st
 
 // --- LLaMABlock ---
 
-LLaMABlock::LLaMABlock(const LLamaConfig &config, const distributed::DistributedTopology &topology)
+LLaMABlock::LLaMABlock(const LLamaConfig &config, const distributed::DistributedTopology &topology,
+                       bool defer_dense_params)
     : hidden_size_(config.hidden_size),
       n_heads_(config.num_attention_heads),
       n_kv_heads_(config.num_key_value_heads),
@@ -65,17 +73,17 @@ LLaMABlock::LLaMABlock(const LLamaConfig &config, const distributed::Distributed
     const size_t local_inter = config.intermediate_size / tp_size;
 
     input_layernorm_weight = make_param({hidden_size_}, "input_layernorm");
-    q_proj = make_param({hidden_size_, local_n_q}, "q_proj");
-    k_proj = make_param({hidden_size_, local_n_kv}, "k_proj");
-    v_proj = make_param({hidden_size_, local_n_kv}, "v_proj");
+    q_proj = make_param({hidden_size_, local_n_q}, "q_proj", defer_dense_params);
+    k_proj = make_param({hidden_size_, local_n_kv}, "k_proj", defer_dense_params);
+    v_proj = make_param({hidden_size_, local_n_kv}, "v_proj", defer_dense_params);
     q_bias = make_param({local_n_q}, "q_bias");
     k_bias = make_param({local_n_kv}, "k_bias");
     v_bias = make_param({local_n_kv}, "v_bias");
-    o_proj = make_param({local_n_q, hidden_size_}, "o_proj");
+    o_proj = make_param({local_n_q, hidden_size_}, "o_proj", defer_dense_params);
     post_attention_layernorm_weight = make_param({hidden_size_}, "post_attention_layernorm");
-    gate_proj = make_param({hidden_size_, local_inter}, "gate_proj");
-    up_proj = make_param({hidden_size_, local_inter}, "up_proj");
-    down_proj = make_param({local_inter, hidden_size_}, "down_proj");
+    gate_proj = make_param({hidden_size_, local_inter}, "gate_proj", defer_dense_params);
+    up_proj = make_param({hidden_size_, local_inter}, "up_proj", defer_dense_params);
+    down_proj = make_param({local_inter, hidden_size_}, "down_proj", defer_dense_params);
 }
 
 LLaMABlock::~LLaMABlock() = default;
@@ -182,7 +190,8 @@ void LLaMABlock::set_device(hal::DeviceType device) const
 
 // --- LLaMAModel ---
 
-LLaMAModel::LLaMAModel(const LLamaConfig &config, const distributed::DistributedTopology &topology)
+LLaMAModel::LLaMAModel(const LLamaConfig &config, const distributed::DistributedTopology &topology,
+                       bool defer_dense_params)
     : config_(config), topology_(topology), embed_tokens_(nullptr), norm_weight_(nullptr), lm_head_(nullptr)
 {
     const size_t pp_size = static_cast<size_t>(topology.pp_size);
@@ -201,7 +210,7 @@ LLaMAModel::LLaMAModel(const LLamaConfig &config, const distributed::Distributed
 
     // Only instantiate blocks assigned to this pipeline stage
     for (size_t i = start_layer; i < end_layer; ++i) {
-        layers_.push_back(std::make_unique<LLaMABlock>(config, topology));
+        layers_.push_back(std::make_unique<LLaMABlock>(config, topology, defer_dense_params));
     }
 
     if (pp_rank == pp_size - 1) {

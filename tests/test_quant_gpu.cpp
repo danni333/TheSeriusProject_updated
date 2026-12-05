@@ -84,7 +84,10 @@ TEST(QuantGpu, Q5KRepackMatchesCpu)
     be->memcpy_d2h(y_gpu.data(), dy, out * sizeof(float));
 
     for (size_t r = 0; r < out; ++r) {
-        const float tol = std::abs(y_cpu[r]) * 1e-3f + 1e-2f;
+        // Both sides dequantize identically and accumulate in fp32; only
+        // summation order differs, so drift stays ~1e-6 relative. The old
+        // 1e-2 absolute floor was ~1000x too permissive.
+        const float tol = std::abs(y_cpu[r]) * 1e-4f + 1e-3f;
         EXPECT_NEAR(y_gpu[r], y_cpu[r], tol) << "row " << r;
     }
 

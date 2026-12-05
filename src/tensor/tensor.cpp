@@ -1226,6 +1226,20 @@ Tensor Tensor::operator/(float scalar) const
 
 // --- Device Synchronization ---
 
+size_t Tensor::storage_extent() const
+{
+    if (shape_.empty()) {
+        return size_;
+    }
+    size_t max_off = 0;
+    for (size_t d = 0; d < shape_.size(); ++d) {
+        if (shape_[d] > 0) {
+            max_off += (shape_[d] - 1) * strides_[d];
+        }
+    }
+    return max_off + 1;
+}
+
 void Tensor::syncToDevice() const
 {
     if (size_ == 0) return;  // Nothing to sync
@@ -1236,7 +1250,10 @@ void Tensor::syncToDevice() const
     }
 
     if (data_gpu_ == nullptr) {
-        const_cast<Tensor *>(this)->data_gpu_ = backend->malloc(size_ * element_size());
+        // Strided views need room for the full offset span, not just
+        // size_ logical elements (column slices exceed size_).
+        const_cast<Tensor *>(this)->data_gpu_ =
+            backend->malloc(storage_extent() * element_size());
         if (data_gpu_ == nullptr) throw std::runtime_error("CUDA malloc failed in syncToDevice");
         const_cast<Tensor *>(this)->owns_gpu_ = true;
     }
@@ -1278,7 +1295,7 @@ void Tensor::alloc_gpu()
     hal::IBackend *backend = hal::get_gpu_backend();
     if (backend == nullptr || !backend->is_available()) return;
     if (data_gpu_ == nullptr) {
-        data_gpu_ = backend->malloc(size_ * element_size());
+        data_gpu_ = backend->malloc(storage_extent() * element_size());
         if (data_gpu_ == nullptr) throw std::runtime_error("CUDA malloc failed in alloc_gpu");
         owns_gpu_ = true;
     }
@@ -1300,7 +1317,9 @@ void Tensor::syncToHost() const
 
     // Ensure host memory is allocated before copying back
     if (data_ == nullptr) {
-        size_t bytes = size_ * element_size();
+        // Strided views need room for the full offset span, not just
+        // size_ logical elements (column slices exceed size_).
+        size_t bytes = storage_extent() * element_size();
         if (pool_ != nullptr) {
             const_cast<Tensor *>(this)->data_ = pool_->allocate(bytes);
         } else {
