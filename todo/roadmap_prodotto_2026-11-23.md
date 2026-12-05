@@ -490,20 +490,37 @@ decode) anche se il batching GPU arriva dopo.
   oversubscription WDDM, warning VRAM corretto). Target WS-A
   (decode ibrido ≥ CPU) raggiunto.
 
-### 4b. Decode GPU eager (Senza graph): copertura e gap — DA FARE
+### 4b. Decode GPU eager (Senza graph): copertura e gap — FATTO
 - Misurato 2026-11-23: `SERIUS_NO_GRAPH=1` sul Qwen2.5-0.5B Q4_K_M =
   **~158 tok/s** vs ~340-470 con graph e ~294-362 llama.cpp eager.
   Il CUDA graph vale ~2-3x: e' il vero vantaggio competitivo attuale.
-- Il graph è eleggibile solo se **tutti** i layer hanno pesi packed FP16
-  su GPU + lm_head_q. Modelli FP16 densi e Q4_0/Q8_0 su certi path
-  ricadono sempre in eager. **Partial offload**: dal 2026-12-01 il
-  prefisso GPU `[0,n_gpu)` ha il suo CUDA graph
-  (`llama_forward_single_token_cuda_prefix_graph`) — vedi sezione 4;
-  il suffix CPU resta eager per costruzione.
-- Lavoro: (a) estendere l'elegibility ai quant type mancanti se i kernel
-  decode li supportano già; (b) ~~graph per il prefisso~~ FATTO;
-  (c) se un modello non è eleggibile, log esplicito del motivo (oggi
-  silenzioso → l'utente crede di usare il graph e non lo usa).
+- **2026-12-05 (Devin) — graph su modelli densi FP16 + layout misti
+  IMPLEMENTATO**: `issue_decode_graph` non ha più una modalità globale
+  (`ctx.dense` rimosso): ogni gruppo di proiezioni per layer — qkv,
+  o, gate|up, down — sceglie **indipendentemente** tra GEMV packed
+  (`gemv_quant_vec_*`) e GEMV denso split-K (`gemv_kn_sk_f16` +
+  `convert_dtype`), perché i GGUF possono lasciare gruppi unpacked
+  ( fuse_rows fallito ) accanto a gruppi packed. lm_head: kernel nuovo
+  `logits_gemv_f16`, fallback `logits_gemv_f32`, oppure lm_head
+  quantizzato (`lm_head_q`, requant Q4_0 della testa densa — l'offload
+  salta le copie FP16/FP32). Eligibility via `graph_layer_eligible`
+  (per gruppo: packed-con-dimensioni OR 3 tensori densi FP16 [K,N] su
+  GPU) in full e prefix graph; `hidden<=4096` per le teste dense.
+- **Copertura quant type verificata su modelli reali** (nessun
+  "ineligible", decode graffiato): Q4_K_M (255 tok/s), FP16 denso
+  (146 tok/s vs 111 eager), SmolLM2 Q4_0 (353) e Q8_0 (272),
+  IQ4_NL requantizzato (136), Q2_K requantizzato (106). I tipi non
+  supportati dal packer vengono requantizzati dal loader, quindi il
+  graph vede solo kind 3-7 — tutti coperti dai kernel.
+- Verificato: `DenseFp16GraphRealGGUFTest.GraphMatchesEagerOnGPU`
+  (max_diff ≤0.035, argmax identici); `test_llama_inference_cuda`
+  12/12 verdi.
+- **Partial offload**: dal 2026-12-01 il prefisso GPU `[0,n_gpu)` ha
+  il suo CUDA graph (`llama_forward_single_token_cuda_prefix_graph`)
+  — vedi sezione 4; il suffix CPU resta eager per costruzione.
+- Lavoro residuo: (c) ~~log esplicito del motivo~~ FATTO
+  (`log_graph_ineligible_once`, una riga per (model,cache) con la
+  causa). Nessun gap di copertura noto.
 
 ### 5. Packaging + release
 - Installer Windows (es. WiX/NSIS o zip + script), bundlingCUDA runtime

@@ -317,6 +317,45 @@ void logits_gemv_f32(const void *x, const void *w_t, void *out, size_t seq, size
                                                        (int)hidden);
 }
 
+// FP16 variant for dense (non-quantized) lm_head heads: x is [seq,hidden]
+// FP16, w_t is [vocab,hidden] FP16 row-major, out is [seq,vocab] FP32.
+// Capture-safe alternative to the cuBLAS mixed GEMV (CUDA graphs cannot
+// always capture cuBLAS workspace allocations).
+__global__ void logits_gemv_f16_kernel(const __half *x, const __half *w, float *out, int seq, int hidden)
+{
+    const int v = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float w_sh[4096];
+    if (hidden > 4096) return;
+
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        w_sh[i] = __half2float(w[(size_t)v * hidden + i]);
+    }
+    __syncthreads();
+
+    const int vocab = gridDim.x;
+    for (int s = 0; s < seq; ++s) {
+        const __half *xr = x + (size_t)s * hidden;
+        float acc = 0.0f;
+        for (int i = tid; i < hidden; i += blockDim.x) {
+            acc += __half2float(xr[i]) * w_sh[i];
+        }
+        acc = reduce_block<float, false>(acc);
+        if (tid == 0) {
+            out[(size_t)s * vocab + v] = acc;
+        }
+        __syncthreads();
+    }
+}
+
+void logits_gemv_f16(const void *x, const void *w, void *out, size_t seq, size_t vocab, size_t hidden,
+                     cudaStream_t stream)
+{
+    if (!x || !w || !out || seq == 0 || vocab == 0 || hidden == 0 || hidden > 4096) return;
+    logits_gemv_f16_kernel<<<(int)vocab, 256, 0, stream>>>((const __half *)x, (const __half *)w, (float *)out,
+                                                          (int)seq, (int)hidden);
+}
+
 // --- In-place scalar multiply ---
 
 template <typename T>

@@ -754,6 +754,82 @@ TEST(DecodeBatchFusedRealGGUFTest, FusedMatchesSerialOnGPU) {
     }
 }
 
+TEST(DenseFp16GraphRealGGUFTest, GraphMatchesEagerOnGPU) {
+    // Dense FP16 GGUF (no packed layer weights): the CUDA-graph decode path
+    // must produce the same logits as the eager single-token decoder. The
+    // graph is toggled with llama_set_decode_no_graph — no env juggling.
+    const char *env_path = nullptr;
+    size_t env_len = 0;
+    getenv_s(&env_len, nullptr, 0, "SERIUS_TEST_GGUF_DENSE");
+    std::string env_buf;
+    if (env_len > 0) {
+        env_buf.resize(env_len);
+        getenv_s(&env_len, env_buf.data(), env_buf.size(), "SERIUS_TEST_GGUF_DENSE");
+        env_path = env_buf.c_str();
+    }
+    const std::string gguf = env_path && env_path[0]
+        ? env_path
+        : "../models/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-fp16.gguf";
+    if (!std::filesystem::exists(gguf)) { GTEST_SKIP() << "model file missing"; }
+#ifndef SERIUS_USE_CUDA
+    GTEST_SKIP() << "CUDA not enabled";
+#endif
+
+    const auto mc = serius::io::gguf_to_model_config(gguf);
+    ASSERT_GT(mc.vocab_size, 0u);
+    model::LLamaConfig cfg;
+    cfg.vocab_size = mc.vocab_size;
+    cfg.hidden_size = mc.d_model;
+    cfg.num_hidden_layers = mc.n_layers;
+    cfg.num_attention_heads = mc.n_heads;
+    cfg.num_key_value_heads = mc.n_kv_heads;
+    cfg.intermediate_size = mc.d_ff;
+    cfg.max_position_embeddings = mc.max_seq_len;
+    cfg.rope_theta = mc.rope_theta;
+    cfg.rms_norm_eps = mc.rms_norm_eps;
+
+    model::LLaMAModel model(cfg);
+    ASSERT_TRUE(serius::io::load_llama_weights_from_gguf_file(gguf, &model));
+    ASSERT_TRUE(offload_llama_model_to_gpu(model));
+    ASSERT_TRUE(model.embed_tokens()->data.is_gpu());
+
+    constexpr size_t kSeq = 8;
+    constexpr int kSteps = 4;
+    KVCache cache_graph, cache_eager;
+    Tensor ids({kSeq});
+    for (size_t i = 0; i < kSeq; ++i) ids[i] = static_cast<float>(1000 + i * 11);
+    llama_forward_inference(model, ids, &cache_graph);
+    llama_forward_inference(model, ids, &cache_eager);
+
+    int cur_token = 5000;
+    size_t cur_pos = kSeq;
+    double worst_diff = 0.0;
+    for (int step = 0; step < kSteps; ++step) {
+        Tensor lg = llama_forward_single_token(model, cur_token, cur_pos, &cache_graph);
+        llama_set_decode_no_graph(true);
+        Tensor le = llama_forward_single_token(model, cur_token, cur_pos, &cache_eager);
+        llama_set_decode_no_graph(false);
+        ASSERT_EQ(lg.size(), le.size());
+        ASSERT_GT(lg.size(), 0u);
+        double max_diff = 0.0;
+        int arg_g = 0, arg_e = 0;
+        for (size_t v = 1; v < lg.size(); ++v) {
+            const float a = lg[v], b = le[v];
+            max_diff = std::max(max_diff, static_cast<double>(std::fabs(a - b)));
+            if (a > lg[arg_g]) arg_g = (int)v;
+            if (b > le[arg_e]) arg_e = (int)v;
+        }
+        worst_diff = std::max(worst_diff, max_diff);
+        std::cerr << "[dense-graph] step=" << step << " max_diff=" << max_diff
+                  << " argmax graph=" << arg_g << " eager=" << arg_e << "\n";
+        EXPECT_LT(max_diff, 0.1) << "step " << step;
+        EXPECT_EQ(arg_g, arg_e) << "step " << step;
+        ++cur_pos;
+        cur_token = (cur_token + 17 + step) % (int)cfg.vocab_size;
+    }
+    std::cerr << "[dense-graph] worst max_diff=" << worst_diff << "\n";
+}
+
 int main(int argc, char **argv) {
     // These tests exercise the CPU batched prefill path; it is opt-in at
     // runtime (ctest also sets it via ENVIRONMENT in tests/CMakeLists.txt).

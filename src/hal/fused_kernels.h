@@ -193,6 +193,12 @@ void convert_dtype(void *out, const void *in, size_t n, DType in_dtype, DType ou
 void logits_gemv_f32(const void *x, const void *w_t, void *out, size_t seq, size_t vocab, size_t hidden,
                      cudaStream_t stream = nullptr);
 
+/// FP16 variant: x [seq,hidden] FP16, w [vocab,hidden] FP16 row-major,
+/// out [seq,vocab] FP32. Capture-safe (plain kernel launches) — used by the
+/// CUDA decode graph for dense FP16 lm_head weights.
+void logits_gemv_f16(const void *x, const void *w, void *out, size_t seq, size_t vocab, size_t hidden,
+                     cudaStream_t stream = nullptr);
+
 // RoPE (Rotary Positional Embedding)
 void rope(void *data, size_t head_dim, size_t seq_len, size_t n_heads, float base, int pos_offset, DType dtype,
           cudaStream_t stream = 0);

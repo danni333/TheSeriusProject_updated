@@ -924,6 +924,44 @@ void log_graph_ineligible_once(const model::LLaMAModel &model, const KVCache *ca
     }
 }
 
+// Dense-FP16 graph eligibility for one projection: a contiguous FP16
+// tensor resident on the GPU with the expected [K,N] shape — the layout
+// issue_decode_graph's dense branch consumes.
+bool graph_dense_proj_ok(const core::autograd::Node *n, size_t r, size_t c)
+{
+    if (n == nullptr) return false;
+    const core::Tensor &t = n->data;
+    return t.dtype() == hal::DType::Float16 && t.is_contiguous() && t.raw_data_gpu() != nullptr &&
+           t.shape().size() == 2 && t.shape()[0] == r && t.shape()[1] == c;
+}
+
+// Packed QuantWeight usable by the graph GEMV kernels.
+bool graph_qw_ok(const quant::QuantWeight &qw, size_t in, size_t out)
+{
+    return qw.gpu_data != nullptr && qw.dev_stride != 0 && qw.in == in && qw.out == out;
+}
+
+// Per-projection-group graph eligibility for one layer. GGUFs can mix
+// packed and dense tensors per projection (a failed fuse_rows leaves the
+// dense FP16 node populated while siblings stay packed), so each of the
+// four fused groups — qkv, o, gate|up, down — needs *either* its packed
+// weight or all of its dense tensors.
+bool graph_layer_eligible(const model::LLaMABlock &b, size_t hidden, size_t kv_dim, size_t inter)
+{
+    const bool qkv_q = graph_qw_ok(b.qkv_w, hidden, hidden + 2 * kv_dim);
+    const bool o_q = graph_qw_ok(b.o_w, hidden, hidden);
+    const bool gu_q = graph_qw_ok(b.gate_up_w, hidden, 2 * inter);
+    const bool down_q = graph_qw_ok(b.down_w, inter, hidden);
+    const bool qkv_d = graph_dense_proj_ok(b.q_proj.get(), hidden, hidden) &&
+                       graph_dense_proj_ok(b.k_proj.get(), hidden, kv_dim) &&
+                       graph_dense_proj_ok(b.v_proj.get(), hidden, kv_dim);
+    const bool o_d = graph_dense_proj_ok(b.o_proj.get(), hidden, hidden);
+    const bool gu_d = graph_dense_proj_ok(b.gate_proj.get(), hidden, inter) &&
+                      graph_dense_proj_ok(b.up_proj.get(), hidden, inter);
+    const bool down_d = graph_dense_proj_ok(b.down_proj.get(), inter, hidden);
+    return (qkv_q || qkv_d) && (o_q || o_d) && (gu_q || gu_d) && (down_q || down_d);
+}
+
 void graph_ctx_destroy(GraphDecodeCtx &c)
 {
     if (c.exec) {
@@ -978,6 +1016,14 @@ void issue_decode_graph(GraphDecodeCtx &ctx, const model::LLaMAModel &model, KVC
     ctx.hidden_states_gpu.mark_dirty(Tensor::DataLocation::GPU);
 
     float *qacc_ptr = static_cast<float *>(ctx.qacc.raw_data_gpu());
+    // Dense FP16 projections: split-K GEMV into the FP32 qacc scratch +
+    // convert_dtype — the same kernels the eager dense path uses, all
+    // capture-safe (no cuBLAS, no allocations).
+    auto dproj = [&](const core::Tensor &x, const core::Tensor &w, void *out, size_t K, size_t N) {
+        cudaMemsetAsync(qacc_ptr, 0, N * sizeof(float), s);
+        hal::gemv_kn_sk_f16(x.raw_data_gpu(), w.raw_data_gpu(), qacc_ptr, K, N, s);
+        hal::convert_dtype(out, qacc_ptr, N, hal::DType::Float32, dtype, s);
+    };
     auto qproj = [&](const quant::QuantWeight &qw, const core::Tensor &x_f16, core::Tensor &out, core::Tensor &x_f32) {
         if (dtype == hal::DType::Float16 && qw.dev_stride != 0) {
             // Fused FP16-in/FP16-out GEMV: skips both convert_dtype launches.
@@ -1022,13 +1068,27 @@ void issue_decode_graph(GraphDecodeCtx &ctx, const model::LLaMAModel &model, KVC
         }
         ctx.normed_buf.mark_dirty(Tensor::DataLocation::GPU);
 
-        // Fused QKV GEMV -> q/k/v are contiguous slices of qkv_buf
-        // ([q | k | v]); downstream kernels take raw pointers, so the three
-        // DtoD slice copies are unnecessary — alias them directly.
-        qproj(blk->qkv_w, ctx.normed_buf, ctx.qkv_buf, ctx.qf32_normed);
-        char *qptr = static_cast<char *>(ctx.qkv_buf.raw_data_gpu());
-        char *kptr = qptr + hidden * esz;
-        char *vptr = kptr + kv_dim * esz;
+        // Q/K/V projections -> contiguous q/k/v buffers. Each fused group
+        // picks packed GEMV or dense split-K GEMV independently — GGUFs
+        // can leave individual groups unpacked (failed fuse_rows).
+        const bool qkv_q = blk->qkv_w.gpu_data != nullptr && blk->qkv_w.dev_stride != 0;
+        const bool o_q = blk->o_w.gpu_data != nullptr && blk->o_w.dev_stride != 0;
+        const bool gu_q = blk->gate_up_w.gpu_data != nullptr && blk->gate_up_w.dev_stride != 0;
+        const bool down_q = blk->down_w.gpu_data != nullptr && blk->down_w.dev_stride != 0;
+        char *qptr, *kptr, *vptr;
+        if (qkv_q) {
+            qproj(blk->qkv_w, ctx.normed_buf, ctx.qkv_buf, ctx.qf32_normed);
+            qptr = static_cast<char *>(ctx.qkv_buf.raw_data_gpu());
+            kptr = qptr + hidden * esz;
+            vptr = kptr + kv_dim * esz;
+        } else {
+            dproj(ctx.normed_buf, blk->q_proj->data, ctx.query_buf.raw_data_gpu(), hidden, hidden);
+            dproj(ctx.normed_buf, blk->k_proj->data, ctx.key_buf.raw_data_gpu(), hidden, kv_dim);
+            dproj(ctx.normed_buf, blk->v_proj->data, ctx.value_buf.raw_data_gpu(), hidden, kv_dim);
+            qptr = static_cast<char *>(ctx.query_buf.raw_data_gpu());
+            kptr = static_cast<char *>(ctx.key_buf.raw_data_gpu());
+            vptr = static_cast<char *>(ctx.value_buf.raw_data_gpu());
+        }
 
         // Fused bias+RoPE(+scale) for Q and K in a single launch; V bias is
         // folded into the cache write.
@@ -1051,19 +1111,35 @@ void issue_decode_graph(GraphDecodeCtx &ctx, const model::LLaMAModel &model, KVC
                                              (int)n_kv_heads, (int)head_dim, (int)kv_dim, s);
         ctx.attention_out.mark_dirty(Tensor::DataLocation::GPU);
 
-        qproj(blk->o_w, ctx.attention_out, ctx.mlp_down, ctx.qf32_attn);
+        if (o_q) {
+            qproj(blk->o_w, ctx.attention_out, ctx.mlp_down, ctx.qf32_attn);
+        } else {
+            dproj(ctx.attention_out, blk->o_proj->data, ctx.mlp_down.raw_data_gpu(), hidden, hidden);
+        }
         hal::rmsnorm_residual_mixed(
             ctx.normed_buf.raw_data_gpu(), ctx.hidden_states_gpu.raw_data_gpu(), ctx.mlp_down.raw_data_gpu(),
             blk->post_attention_layernorm_weight->data.raw_data_gpu(), hidden, 1, eps, dtype, dtype, s);
         ctx.hidden_states_gpu.mark_dirty(Tensor::DataLocation::GPU);
         ctx.normed_buf.mark_dirty(Tensor::DataLocation::GPU);
 
-        // Fused gate|up + SwiGLU + down.
-        qproj(blk->gate_up_w, ctx.normed_buf, ctx.gu_buf, ctx.qf32_normed);
+        // MLP: gate|up -> SwiGLU -> down. The fused gate_up_w GEMV and the
+        // two dense GEMVs produce the same [gate|up] layout in gu_buf.
+        if (gu_q) {
+            qproj(blk->gate_up_w, ctx.normed_buf, ctx.gu_buf, ctx.qf32_normed);
+        } else {
+            char *gu0 = static_cast<char *>(ctx.gu_buf.raw_data_gpu());
+            char *gu1 = gu0 + inter * esz;
+            dproj(ctx.normed_buf, blk->gate_proj->data, gu0, hidden, inter);
+            dproj(ctx.normed_buf, blk->up_proj->data, gu1, hidden, inter);
+        }
         hal::swiglu(ctx.gu_buf.raw_data_gpu(), ctx.gu_buf.raw_data_gpu(),
                     (char *)ctx.gu_buf.raw_data_gpu() + inter * esz, inter, dtype, s);
         ctx.gu_buf.mark_dirty(Tensor::DataLocation::GPU);
-        qproj(blk->down_w, ctx.gu_buf, ctx.mlp_down, ctx.qf32_gu);
+        if (down_q) {
+            qproj(blk->down_w, ctx.gu_buf, ctx.mlp_down, ctx.qf32_gu);
+        } else {
+            dproj(ctx.gu_buf, blk->down_proj->data, ctx.mlp_down.raw_data_gpu(), inter, hidden);
+        }
         pending_delta = ctx.mlp_down.raw_data_gpu();
     }
 
@@ -1090,6 +1166,27 @@ void issue_decode_graph(GraphDecodeCtx &ctx, const model::LLaMAModel &model, KVC
     }
     ctx.normed_buf.mark_dirty(Tensor::DataLocation::GPU);
     const quant::QuantWeight *lq = model.lm_head_q();
+    const bool lq_gpu = lq != nullptr && lq->gpu_data != nullptr && lq->dev_stride != 0 &&
+                        lq->out == cfg.vocab_size && lq->in == hidden;
+    if (!lq_gpu) {
+        // Dense lm_head: plain-kernel GEMV (cuBLAS is not reliably
+        // capturable into a CUDA graph). FP16 head goes direct; an FP32
+        // head needs one convert_dtype on the normalized row first.
+        // Eligibility guarantees one of the two exists.
+        if (const core::Tensor *lhead16 = model.lm_head_fp16_t()) {
+            hal::logits_gemv_f16(ctx.normed_buf.raw_data_gpu(), lhead16->raw_data_gpu(),
+                                 ctx.logits_dev.raw_data_gpu(), 1, cfg.vocab_size, hidden, s);
+        } else {
+            const core::Tensor *lhead32 = model.lm_head_fp32();
+            if (lhead32 == nullptr) return;  // unreachable: eligibility checked
+            hal::convert_dtype(ctx.qf32_normed.raw_data_gpu(), ctx.normed_buf.raw_data_gpu(), hidden, dtype,
+                               hal::DType::Float32, s);
+            hal::logits_gemv_f32(ctx.qf32_normed.raw_data_gpu(), lhead32->raw_data_gpu(),
+                                 ctx.logits_dev.raw_data_gpu(), 1, cfg.vocab_size, hidden, s);
+        }
+        ctx.logits_dev.mark_dirty(Tensor::DataLocation::GPU);
+        return;
+    }
     // FP16 x in, FP32 logits out — still skips the input convert_dtype.
     const void *sx = nullptr;
     if (lq->dev_kind == 3 || lq->dev_kind == 4 || lq->dev_kind == 6) {
@@ -1146,23 +1243,30 @@ Tensor llama_forward_single_token_cuda_graph(const model::LLaMAModel &model, int
         log_graph_ineligible_once(model, cache, "embed_tokens not on GPU");
         return Tensor();
     }
-    if (model.lm_head_q() == nullptr || model.lm_head_q()->gpu_data == nullptr ||
-        model.lm_head_q()->dev_stride == 0) {
-        log_graph_ineligible_once(model, cache, "lm_head not quantized on GPU");
-        return Tensor();
-    }
-    if (model.lm_head_q()->out != cfg.vocab_size) {
-        log_graph_ineligible_once(model, cache, "lm_head output dim mismatch");
-        return Tensor();
-    }
+    // Every projection group of every layer must be resolvable — packed
+    // QuantWeight on GPU or dense FP16 tensor — independently per group
+    // (GGUFs can mix the two). The lm_head may be packed (Q4_0 requant —
+    // the GPU offload then skips the FP16/FP32 copies) or dense
+    // FP16/FP32 [vocab,hidden] on GPU; the logits kernels keep the weight
+    // row in shared memory, so hidden<=4096 for the dense heads.
     for (const auto &blk : model.layers()) {
-        const auto *b = blk.get();
-        if (!b->qkv_w.gpu_data || !b->gate_up_w.gpu_data || !b->o_w.gpu_data || !b->down_w.gpu_data ||
-            b->qkv_w.dev_stride == 0 || b->gate_up_w.dev_stride == 0 || b->o_w.dev_stride == 0 ||
-            b->down_w.dev_stride == 0) {
-            log_graph_ineligible_once(model, cache, "a projection is not fully packed on GPU");
+        if (!graph_layer_eligible(*blk.get(), hidden, kv_dim, inter)) {
+            log_graph_ineligible_once(model, cache, "a projection group is neither packed nor dense FP16 on GPU");
             return Tensor();
         }
+    }
+    const auto *lq = model.lm_head_q();
+    const bool lq_ok = lq != nullptr && lq->gpu_data != nullptr && lq->dev_stride != 0 &&
+                       lq->out == cfg.vocab_size && lq->in == hidden;
+    auto lm_head_ok = [&](hal::DType want) {
+        const core::Tensor *lh = (want == hal::DType::Float16) ? model.lm_head_fp16_t() : model.lm_head_fp32();
+        return lh && lh->dtype() == want && lh->is_contiguous() && lh->raw_data_gpu() != nullptr &&
+               lh->shape().size() == 2 && lh->shape()[0] == cfg.vocab_size && lh->shape()[1] == hidden &&
+               hidden <= 4096;
+    };
+    if (!lq_ok && !lm_head_ok(hal::DType::Float16) && !lm_head_ok(hal::DType::Float32)) {
+        log_graph_ineligible_once(model, cache, "no usable lm_head on GPU (quant or dense FP16/FP32)");
+        return Tensor();
     }
 
     // The graph reads/writes cache->layers[i].k/v directly during capture —
@@ -1349,7 +1453,8 @@ bool llama_forward_single_token_cuda_prefix_graph(const model::LLaMAModel &model
     hal::DType dtype = model.embed_tokens()->data.dtype();
 
     // Eligibility: FP16 activations, embeddings on GPU, and every prefix
-    // layer's fused projections packed on GPU — same bar as the full graph.
+    // layer's projection groups resolvable on GPU — packed QuantWeight or
+    // dense FP16 tensor, per group (same bar as the full graph).
     if (dtype != hal::DType::Float16) {
         log_graph_ineligible_once(model, cache, "prefix: activations not FP16");
         return false;
@@ -1359,11 +1464,8 @@ bool llama_forward_single_token_cuda_prefix_graph(const model::LLaMAModel &model
         return false;
     }
     for (size_t i = 0; i < n_gpu; ++i) {
-        const auto *b = model.layers()[i].get();
-        if (!b->qkv_w.gpu_data || !b->gate_up_w.gpu_data || !b->o_w.gpu_data || !b->down_w.gpu_data ||
-            b->qkv_w.dev_stride == 0 || b->gate_up_w.dev_stride == 0 || b->o_w.dev_stride == 0 ||
-            b->down_w.dev_stride == 0) {
-            log_graph_ineligible_once(model, cache, "prefix: a projection is not fully packed on GPU");
+        if (!graph_layer_eligible(*model.layers()[i].get(), hidden, kv_dim, inter)) {
+            log_graph_ineligible_once(model, cache, "prefix: a projection group is neither packed nor dense FP16 on GPU");
             return false;
         }
     }
