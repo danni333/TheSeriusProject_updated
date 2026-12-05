@@ -533,3 +533,39 @@ streamano uniformemente a ~8.4GB/s.
 **Stato del gap**: SERIUS ~2.31 tok/s vs llama.cpp ~2.6-2.85 → ~1.2x.
 Tutto il residuo è efficienza di streaming GEMV: ~8.4 vs ~10.6 GB/s
 effettivi. Kernel già a 4-blocchi/iter con doppia catena dpbusd.
+
+## Esito Fase 73l — SERIUS_REQUANT: load-time requantization (2026-12-02)
+
+**Implementazione**: `SERIUS_REQUANT=q41|q40` in
+`hf_llama_loader.cpp` — dopo `take_quant`, prima della fusion, tutti i 7
+weight di layer Q8_0 vengono reconvertiti via `quant_weight_q80_to_q41`
+(esistente) / `quant_weight_q80_to_q40` (nuovo, `gguf_loader.cpp`).
+La fusion qkv/gate_up resta uniforme-type. lm_head resta Q4_0.
+Opt-in via env, nessun cambio default.
+
+**Risultati 3B Q8_0, macchina libera, 96 token, prompt identico**:
+
+| Config | tok/s | fwd ms/tok | vs llama.cpp ~2.6-2.85 |
+|---|---|---|---|
+| baseline Q8_0 | 2.31 | 385 | ~1.2x più lento |
+| **SERIUS_REQUANT=q41** | **4.83** | 191 | **~1.8x PIÙ VELOCE** |
+| SERIUS_REQUANT=q40 | 4.19 | 219 | ~1.5x più veloce |
+
+- q41: layer weights 1.0625 → 0.625 B/param (-41% byte DRAM/token);
+  output coerente, confidence ~0.37.
+- q40: 0.5625 B/param (-47%) ma **non più veloce di q41** — delta entro
+  la varianza termica ±15-20% (run successivi più caldi) e/o kernel
+  q40vnni con più uop di unpack nibble; in ogni caso Q4_1 ha qualità
+  superiore (min term) → **q41 è il punto ottimo**.
+- Load time: requant scalar ~30-60s aggiuntivi one-time (accettabile,
+  opt-in).
+
+**Nota qualità**: Q8_0→Q4_1 è una perdita reale (~4.5bpw vs 8bpw).
+Utile per throughput su CPU DRAM-bound; per qualità massima tenere
+baseline. possibili estensioni: Q4_K→Q4_1 per modelli K-quant,
+SERIUS_REQUANT come flag CLI, o selezione per-tensor.
+
+**Update 2026-12-02**: `--requant q41|q40` esposto come flag CLI in
+`serius chat`/`serius generate` (mappa su SERIUS_REQUANT prima del load).
+Fix build: rimossa dichiarazione shadow `qkv_total` in
+llama_inference.cpp:634 (warning C4456→errore).

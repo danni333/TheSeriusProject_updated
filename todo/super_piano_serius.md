@@ -31,12 +31,18 @@ benchmark onesti (`serius bench`), test suite ~712 verde.
 
 ### WS-A — Partial offload: sistemare o seppellire (PRIORITÀ MASSIMA)
 
+> **STATO 2026-12-01: CHIUSO.** Tutti e 5 i task completati (vedi sotto).
+> Decode ibrido ≥ CPU-only verificato su 3 modelli; prefisso ha CUDA
+> graph proprio; `offload_llama_model_partial` exception-safe con
+> rollback. Misure in `roadmap_prodotto_2026-11-23.md` sezione 4.
+
 **Perché bloccante**: `--gpu-layers N` è esposto in `chat`, `generate`,
 `serve`. A ~0.3 tok/s è peggio del CPU pieno — l'utente che lo prova
 conclude che Serius non funziona.
 
 **Target**: decode ibrido ≥ CPU-only sullo stesso modello (layer GPU
-dovrebbero *aiutare*, non rompere).
+dovrebbero *aiutare*, non rompere). **RAGGIUNTO**: 7B Q8_0 1.25 vs
+0.62 tok/s; Coder-1.5B Q4_K_M 14.5 tok/s; SmolLM2 40 vs ~20 tok/s.
 
 **Analisi tecnica** (`src/infer/llama_inference.cpp:1284-1310`,
 `src/infer/llama_inference_cuda.cpp` `llama_forward_single_token_cuda_impl`,
@@ -52,35 +58,21 @@ dovrebbero *aiutare*, non rompere).
 - Il D2H della hidden `{1,hidden}` per token è piccolo — non è il
   collo; sono i kernel.
 
-**Task**:
+**Task** (tutti completati 2026-12-01):
 
-1. **Scratch persistente** in `llama_forward_single_token_cuda_impl`:
-   spostare le allocazioni `{1,N}` fuori dal layer loop (oBetter: un
-   `DecodeScratch` per (model, layer_range) in cache, come
-   `quant_prefill_scratch`). Ogni cudaMalloc ~10-20µs × ~10 buffer ×
-   N layer × token = millisecondi sprecati.
-2. **Prefill batched per il prefisso**: `llama_forward_inference` con
-   partial layers oggi fa loop per-token su TUTTI i layer
-   (`llama_inference.cpp:1140` esclude esplicitamente il batch).
-   Serve un path ibrido: prefisso GPU batched (riusa
-   `llama_forward_cuda_impl` con layer_begin/end) → suffix CPU batched.
-   TTFT attuale è il vero killer per prompt lunghi.
-3. **Pesi packed nel prefisso**: se i layer GPU usano lo stesso
-   `use_quant`/`qproj` del decode full-GPU, il prefisso viaggia a
-   bandwidth quantizzato. Richiede che `offload_llama_model_partial`
-   carichi anche `qkv_w`/`gate_up_w`/`o_w`/`down_w` packed (oggi tiene
-   solo FP32 dual-resident).
-4. **Graph parziale**: il CUDA graph può catturare il solo prefisso
-   (input token+pos, output hidden D2H) — il suffix CPU resta eager.
-   Kernel catturati = ~70% del layer loop → gran parte del beneficio
-   graph senza duplicare KV logic.
-5. **Misura**: `serius generate --gpu-layers 8` su Qwen2.5-Coder-1.5B
-   (non entra in 6GiB) → target ≥2 tok/s (vs 0.3 oggi, vs ~1.3 CPU).
-
-**Alternativa se WS-A fallisce**: rimuovere `--gpu-layers` da CLI/serve
-e documentare "partial offload non supportato" — meglio di una flag
-velenosa. Decisione dopo il task 1 (se scratch da solo porta a >1 tok/s
-il fix completo è realistico).
+1. ~~**Scratch persistente**~~ — `DecodeScratch` in
+   `llama_forward_single_token_cuda_impl` (2026-11-24).
+2. ~~**Prefill batched per il prefisso**~~ —
+   `llama_forward_partial_prefill_last` + `llama_forward_suffix_cpu_batched`
+   (2026-11-24).
+3. ~~**Pesi packed nel prefisso**~~ — `offload_llama_model_partial`
+   carica `qkv_w`/`gate_up_w`/`o_w`/`down_w` + `lm_head_q` packed,
+   skip copie dense FP16 (2026-11-24).
+4. ~~**Graph parziale**~~ — `llama_forward_single_token_cuda_prefix_graph`
+   cattura il prefisso `[0,n_gpu)` con D2H hidden su buffer pinned;
+   fallback eager su `SERIUS_NO_GRAPH`/hook/ineligible (2026-12-01).
+5. ~~**Misura**~~ — `--gpu-layers 8` Coder-1.5B: 1.95 → **14.5 tok/s**
+   a 16 layer; target ≥2 tok/s superato.
 
 ### WS-B — Decode GPU eager: copertura graph (PRIORITÀ ALTA)
 
@@ -191,7 +183,7 @@ in `LoadedModel` — manca il pool di slot e lo scheduler.
 ## 4. Sequenza consigliata
 
 ```
-Fase 1 (bloccante):   WS-A partial offload → fix o rimozione onesta
+Fase 1 (bloccante):   ~~WS-A partial offload~~ FATTO 2026-12-01
 Fase 2 (vantaggio):   WS-B graph coverage + log elegibility
 Fase 3 (concurrente): WS-C CPU (gemelli kernel: utente) — non toccare
                       matvec_quant.cpp mentre ci lavora

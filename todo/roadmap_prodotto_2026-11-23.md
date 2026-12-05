@@ -238,6 +238,96 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
   seriali (concurrent requests = context switch, non batching) che
   almeno toglie l'head-of-line blocking percepito.
 
+#### Piano continuous batching — sottofasi (multi-sessione)
+
+Vincoli noti: `infer::KVCache` è già per-sequenza (layers+k/v+current_len)
+ma il server condivide UNA kv_cache per modello con prefix-reuse via
+`cached_token_ids`; `llama_forward_single_token` è single-seq;
+`sample_gpu_candidates` lavora su logits GPU; CUDA graph è single-seq
+e embedde puntatori KV grezzi (graph_ctx distrutto su realloc KV);
+`inference_mutex_` serializza tutto.
+
+- **F1 — Decode batched primitive (CPU, correctness-first)** — **FATTO
+  (2026-11-29, Devin)**: `llama_decode_batch(model, token_ids[M],
+  positions[M], caches[M]) -> vector<Tensor>` in
+  `llama_inference.{h,cpp}` — v1 loop su `llama_forward_single_token`
+  per seq con KVCache proprio. Test `DecodeBatchMatchesSerial` in
+  `test_llama_inference_cuda.cpp`: 3 seq × 4 step, logits
+  **bit-identical** al seriale (PASS). Prossimo: F2 scheduler.
+- **F2 — Scheduler + KV pool server-side** — **FATTO (2026-12-01,
+  Devin)**: `src/server/gen_scheduler.{h,cpp}` — `LlamaGenScheduler`
+  (un thread per modello, `--max-batch N`, default 1 = path legacy
+  invariato). Prefill serializzato (`prefill_llama`), decode
+  round-robin via `llama_decode_batch` con `KVCache` per slot.
+  `ChatSseFormatter` estratto da `stream_llama` e condiviso
+  (chunk SSE byte-identici). `GenSlot` = handle consumer
+  (mutex+cv+code chunks); `gen_slot_result`/`gen_slot_stream`.
+  Integrazione: `LoadedModel::scheduler` creato in
+  `maybe_create_gen_scheduler` dopo l'offload; HTTP chat +
+  completions (stream e non-stream, JSON retry inclusi) e WebSocket
+  instradano via `llama_gen_submit` — submit sotto
+  `inference_mutex_`, consume FUORI (unique_lock + unlock) per non
+  serializzare le attese. UAF su JSON retry fixata (re-find modello).
+  `sink.done` opzionale in `gen_slot_stream` (WS non lo setta).
+  Verificato live: 4 req concorrenti ×40 tok in 1.74s (vs ~9s
+  seriali), streaming SSE corretto, nessun errore in log.
+  NOTA: `batcher.{h,cpp}` resta codice morto — candidato a rimozione.
+  Prossimo: F3 misura CPU onesta, F4 decode batched GPU.
+- **F3 — Misura CPU onesta** — **FATTO (2026-12-01, Devin)**.
+  Misurato su SmolLM2-135M Q4_0 CPU, 8 req concorrenti ×100 tok,
+  prompt IDENTICI (temperature 0):
+  - `--max-batch 1` (seriale): 800 tok in **9.45s** → 84.6 tok/s
+    aggregato; latenza per-request 1.2s → **9.1s** (head-of-line
+    blocking: l'ultima request aspetta tutte le precedenti).
+  - `--max-batch 8`: 800 tok in **13.65s** → 58.6 tok/s (**-31%**);
+    tutte le request finiscono insieme a ~13.3s (fairness perfetta).
+  **Conclusione**: su CPU il batching compra fairness ma perde
+  throughput — la decode work è identica (decode_batch itera i
+  single-forward) e si perde il prefix-cache condiviso (ogni slot
+  prefilla da zero). Con prompt DISTINTI il gap si riduce (la
+  prefill va pagata in entrambi i path). Decisione: `--max-batch`
+  resta opt-in (default 1); se si vorrà batching CPU di default
+  serve un KV pool con prefix-sharing tra slot (F5+). Il vero
+  payoff resta F4 GPU.
+- **F4 — Decode batched GPU** — **MISURATO (2026-12-02, Devin)**.
+  Il "bug EOS" è RISOLTO come non-bug: divergenza numerica
+  FP16(GPU)-vs-FP32(CPU) su argmax di coltello (margine 0.12 <
+  rumore RMS ~0.12 sui 49k logits). Tutti i path GPU
+  (batched prefill, decode eager, CUDA graph) coerenti tra
+  loro; la CLI "funzionava" solo grazie a repeat_penalty 1.15
+  di default. Diagnosi completa in nota sotto / subagent.
+  **Misura GPU (SmolLM2-135M Q4_0, 4 req ×60 tok, prompt
+  identici, temp 0)**:
+  - `--max-batch 1` (graph decode + prefix cache): 240 tok in
+    **0.69s** → ~350 tok/s aggregato; per-request 0.22-0.43s.
+  - `--max-batch 4` (decode_batch → eager per-slot): 240 tok in
+    **3.25s** → ~74 tok/s (**~5x più lento**): l'eager decode
+    rinuncia ai CUDA graph (~4x) E ogni slot prefilla da zero
+    (niente prefix cache condivisa).
+  **Conclusione onesta**: `llama_decode_batch` GPU eager è un
+  path di CORRETTEZZA (4/4 output identici e validi), non di
+  performance. Il payoff reale richiede kernel M×1 batched
+  (amortizzare la lettura dei pesi su M sequenze — come fa
+  llama.cpp continuous batching) oppure graph-per-slot
+  (throughput uguale al seriale, solo fairness migliore).
+  TODO: (a) kernel batched M×1 per le proj quantized +
+  attention su KV multiple — lavoro grosso, multi-sessione;
+  (b) valutare se avvisare/disabilitare il scheduler su GPU
+  full-offload finché (a) non esiste — oggi `--max-batch>1`
+  su GPU è ~5x peggio del seriale.
+- **F5 — Hardening** — **FATTO (2026-12-05)**:
+  - `InferenceMetrics` (`metrics.{h,cpp}`): aggiunti gauge atomici lock-free `llm_scheduler_running_slots`, `llm_scheduler_waiting_slots` e contatori `llm_requests_cancelled_total`, `llm_requests_timed_out_total`, `llm_requests_rejected_total`, più `on_token_generated` ora chiamato in `LlamaGenScheduler::accept_token`. Esposti sia in Prometheus text sia in `GET /metrics` JSON.
+  - `LlamaGenScheduler` (`gen_scheduler.{h,cpp}`): timeout per-slot (`--slot-timeout` / `GenParams::timeout_ms` / `"timeout_ms"` JSON), check cancellazione/scadenza pre-admit (salta `prefill_llama`), guard `max_new_tokens == 0`, double-finish guard, `gen_slot_result(..., timeout_ms)`.
+  - `server.cpp`: `llama_gen_submit` restituisce `GenSubmitResult` → HTTP `503 queue_full` (senza leak di `active_requests_`) e HTTP `504 timeout`; aggiunti flag CLI `--max-waiting` e `--slot-timeout`.
+  - Fix bug silenzioso `nlohmann::json::insert(begin(), {{"role","system"},...})` in `server.cpp` (RAG chat injection) e `server_generation.cpp` (`response_format` ChatML): chiamava l'overload range `initializer_list` inserendo 2 array invece di 1 oggetto `system`.
+  - Test HTTP in `tests/test_server.cpp`: `BatchSchedulerMetricsAndZeroMaxTokens`, `BatchSchedulerQueueFullCancelAndTimeout`, `RagUnavailableWhenDisabled`, `RagCrudAndQuery`, `RagChatCompletionInjection` (17/17 `ServerTest`, `ctest` 759/759 verde).
+  - Documentazione aggiornata: `docs/cli-reference.md`, `docs/api-reference.md`, `docs/experimental.md`.
+  - Residuo opzionale: soak test prolungato con `--max-batch > 1` su carico concorrente reale.
+
+Stima: F1 = 1 sessione, F2 = 1-2, F3 = 0.5, F4 = 1-2, F5 = 0.5-1.
+Completare F1+F2 dà un server concorrente funzionante (context-switch
+decode) anche se il batching GPU arriva dopo.
+
 ### 3. Prefill GPU batched (gap 0.3x)
 - Batched prefill esiste (`SERIUS_PREFILL_BATCH` ON) ma usa pesi densi
   FP16/cublas path; llama.cpp usa GEMM quantizzato tiling.
@@ -314,8 +404,25 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
 - I pesi packed-quant nel prefisso erano già caricati dall'offload
   (`packed-quant` nel log) — il collo era solo alloc churn +
   transpose/contiguous per layer.
-- Resta da fare: CUDA graph per il prefisso (WS-A.4), prefill batched
-  prefisso (WS-A.2, in corso lato utente), misura finale vs CPU.
+- **WS-A.4 CUDA graph per il prefisso parziale — IMPLEMENTATO
+  (2026-12-02)**: `issue_decode_graph` ora accetta `n_gpu` (0 = full
+  model, >0 = prefisso parziale): loop limitato a `[0,n_gpu)`, epilogo
+  che folds l'ultimo down-delta e fa D2H del residual FP32 in un buffer
+  pinned (`cudaHostAlloc`). Nuovo
+  `llama_forward_single_token_cuda_prefix_graph` in
+  `llama_inference_cuda.cpp` (stessa eligibility del full graph: FP16,
+  embed GPU, 4 fused quant packed per layer prefix, GPU KV nel range;
+  KV growth → re-capture; `SERIUS_NO_GRAPH=1` disabilita). Chiamato da
+  `llama_forward_single_token_partial` con fallback eager.
+  **Misura A/B stesso binario** (7B Q8_0, `--gpu-layers 16`, prompt
+  "Once upon a time", 24 tok): graph **1.32 tok/s** vs eager
+  (`SERIUS_NO_GRAPH=1`) **0.92 tok/s** → **+43%**; vs CPU-only 0.54 →
+  **+144%**. Output identico, `[cuda-graph] prefix captured` conferma
+  l'engagement. A 16 layer la stima VRAM (~6.4GiB) supera i 5GiB liberi
+  — funzionante ma sul bordo; `--gpu-layers auto` (plan_partial)
+  preferibile.
+- Resta da fare: prefill batched prefisso (WS-A.2), misura modelli
+  >VRAM con grafico.
 - **2026-11-24 (Devin)**: prefisso packed-quant upgrade —
   `offload_llama_model_partial` ora carica i `QuantWeight` fused
   (Q4_0/Q4_1/Q8_0/Q4_K- aligned) dei layer GPU + **lm_head packed**,
@@ -337,17 +444,35 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
   Partial resta il path per modelli >VRAM; su questo HW il target
   sensato è metamà layers. Prossimo: misurare un modello che NON
   entra in VRAM (serve download 7B) e valutare graph per il prefisso.
+- **2026-12-01 (Devin) — WS-A chiuso**: prefisso CUDA graph
+  (`llama_forward_single_token_cuda_prefix_graph`, layer range
+  `[0,n_gpu)` + D2H hidden su pinned buffer, log
+  `[cuda-graph] prefix captured`) con fallback eager
+  (`SERIUS_NO_GRAPH=1`, hook attivi, dtype/non-packed → log motivo
+  una tantum). `offload_llama_model_partial` ristrutturato in 2
+  fasi exception-safe: upload packed PRIMA di ogni mutazione
+  (rollback di `gpu_data` su cudaMalloc fail → CPU fallback
+  valido), check anticipo layer senza pesi GPU-packed né densi
+  (packed_only + repack fallito), poi cast FP16. Misure RTX 3060
+  6GB: SmolLM2-135M Q4_0 `--gpu-layers 10` → **40 tok/s** (CPU ~20);
+  Qwen2.5-Coder-1.5B Q4_K_M `--gpu-layers 16` → **14.5 tok/s**;
+  Qwen2.5-7B Q8_0 `--gpu-layers 20` → 1.25 tok/s vs 0.62 CPU-only
+  (suffix CPU dominate; `--gpu-layers 27` → 0.28 tok/s per
+  oversubscription WDDM, warning VRAM corretto). Target WS-A
+  (decode ibrido ≥ CPU) raggiunto.
 
 ### 4b. Decode GPU eager (Senza graph): copertura e gap — DA FARE
 - Misurato 2026-11-23: `SERIUS_NO_GRAPH=1` sul Qwen2.5-0.5B Q4_K_M =
   **~158 tok/s** vs ~340-470 con graph e ~294-362 llama.cpp eager.
   Il CUDA graph vale ~2-3x: e' il vero vantaggio competitivo attuale.
 - Il graph è eleggibile solo se **tutti** i layer hanno pesi packed FP16
-  su GPU + lm_head_q. Modelli FP16 densi, Q4_0/Q8_0 su certi path, e
-  **partial offload** ricadono sempre in eager.
+  su GPU + lm_head_q. Modelli FP16 densi e Q4_0/Q8_0 su certi path
+  ricadono sempre in eager. **Partial offload**: dal 2026-12-01 il
+  prefisso GPU `[0,n_gpu)` ha il suo CUDA graph
+  (`llama_forward_single_token_cuda_prefix_graph`) — vedi sezione 4;
+  il suffix CPU resta eager per costruzione.
 - Lavoro: (a) estendere l'elegibility ai quant type mancanti se i kernel
-  decode li supportano già; (b) valutare graph per il prefisso GPU del
-  partial offload (le layer CPU non entrano nel graph ma il prefisso sì);
+  decode li supportano già; (b) ~~graph per il prefisso~~ FATTO;
   (c) se un modello non è eleggibile, log esplicito del motivo (oggi
   silenzioso → l'utente crede di usare il graph e non lo usa).
 
@@ -396,12 +521,20 @@ da qui. Baseline misurata in `BENCHMARKS.md` (confronto diretto vs llama.cpp).
   temp-scaled full-vocab (top_k/top_p truncation non riflessa —
   approssimazione documentata). Verificato live su entrambi gli endpoint
   e in streaming.
-- Ancora mancanti: `response_format` (json_object = hint prompt facile;
-  json_schema = constrained decoding/grammar, grosso lavoro), `user`,
-  errori `param`/`code` completi. NOTA: `stop`/`include_usage`/
-  `penalties`/`logprobs` sono ignorati silenziosamente sui modelli
-  `TransformerModel` (path didattico legacy) — se serve, ritornare 400
-  o implementare lì.
+- **Fatto (2026-11-29, Devin)**: `response_format` — `json_object` e
+  `json_schema` come hint (system message inject per ChatML, suffisso per
+  completions) + validazione output (fence ```json strip, object richiesto
+  per json_object) + **un retry** con suffix correttivo sul path
+  non-stream llama (KV prefix cache lo rende economico). `type:"text"` =
+  no-op; type ignoto → 400. `json_schema` è **best-effort**: niente
+  grammar/constrained decoding — la compliance dipende dal modello
+  (verificato: SmolLM2-135M ignora l'hint; servono modelli più forti).
+  Streaming: hint applicato, niente validazione/retry (chunk già inviati).
+- Ancora mancanti: `user`, errori `param`/`code` completi, e se serve un
+  vero `json_schema` vincolante serve un motore grammar (GBNF-style,
+  grosso lavoro — stimato come continuous batching). NOTA: `stop`/
+  `include_usage`/`penalties`/`logprobs`/`response_format` sono ignorati
+  silenziosamente sui modelli `TransformerModel` (path didattico legacy).
 - WebSocket non richiesto per ora.
 
 ### 8. Unificazione path inferenza
@@ -578,8 +711,9 @@ numeri assumono sistema scarico — riverificare che il gain regga con
 
 ## Metriche di successo per "vendibile"
 
-- `--gpu-layers N` decode ≥ CPU-only sullo stesso modello (oggi ~0.25x —
-  **bloccante**: una flag esposta che peggiora le cose non è vendibile).
+- `--gpu-layers N` decode ≥ CPU-only sullo stesso modello — **RAGGIUNTO
+  2026-12-01** (7B Q8_0: 1.25 vs 0.62 tok/s; 1.5B Q4_K_M: 14.5 tok/s;
+  SmolLM2: 40 vs ~20 tok/s).
 - Decode GPU eager ≥ 0.8x llama.cpp (oggi ~0.5x senza graph).
 - CPU decode ≥ 0.7x llama.cpp stesso HW (stime 2026-11-27 a sistema
   scarico: SmolLM2 Q4_0 ~63–76 tok/s, Qwen2.5-0.5B Q4_K_M ~16–19 tok/s —

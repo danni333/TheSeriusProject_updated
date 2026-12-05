@@ -361,5 +361,7 @@ class RequestQueue {
   `ContentReceiver` httplib (primo chunk SSE con `"content"`); report
   espone `ttft_p50_ms`/`ttft_p99_ms` in JSON e ASCII. Verificato live:
   p50 ~9.5s su qwen25-coder-1.5b Q4_0 CPU.
-- Partial offload: `--gpu-layers N` in serve/chat attiva
-  `plan_llama_gpu_offload` (via di mezzo GPU/CPU per modelli grandi).
+- Partial offload: `--gpu-layers N` in serve/chat/generate attiva
+  `offload_llama_model_partial` (prefisso GPU packed-quant + CUDA graph,
+  suffix CPU); `auto` (default) usa `plan_partial_gpu_layers` quando il
+  modello intero non entra in VRAM. Chiuso 2026-12-01 (WS-A).
