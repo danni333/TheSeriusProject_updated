@@ -90,6 +90,16 @@ core::Tensor llama_forward_inference(const model::LLaMAModel &model, const core:
 core::Tensor llama_forward_inference_last(const model::LLaMAModel &model, const core::Tensor &token_ids,
                                           KVCache *cache = nullptr);
 
+/// Chunked continuation prefill for GPU full-offload models: `token_ids`
+/// are suffix tokens appended to the KV already present in `cache`
+/// (cache->layers[i].current_len = prefix length). Attention covers the
+/// whole cached prefix via chunked CUDA prefill. Returns last-position
+/// logits [1, vocab_size], or an empty tensor when not applicable
+/// (non-GPU model, empty prefix, memory budget) — caller falls back to
+/// per-token decode.
+core::Tensor llama_forward_prefill_continue_last(const model::LLaMAModel &model, const core::Tensor &token_ids,
+                                                 KVCache *cache = nullptr);
+
 /// Same but for a single token (optimized path for generation steps).
 /// @param model  Loaded LLaMAModel
 /// @param token_id  Single token ID

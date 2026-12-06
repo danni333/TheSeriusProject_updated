@@ -28,6 +28,12 @@ void fused_layernorm_residual(void *x, const void *residual, const void *gamma, 
 void fused_masked_softmax(void *x, const void *mask, size_t batch_heads, size_t seq_q, size_t seq_k, DType dtype,
                           float scale, cudaStream_t stream = 0);
 
+// Chunked-prefill softmax: x is {batch_heads, seq_q, seq_k} where seq_k
+// covers kv_offset cached positions plus seq_q new ones. Query row q_idx
+// attends keys [0, kv_offset + q_idx]; kv_offset == 0 is plain causal.
+void fused_masked_softmax_kv(void *x, size_t batch_heads, size_t seq_q, size_t seq_k, size_t kv_offset,
+                             DType dtype, float scale, cudaStream_t stream = 0);
+
 // Fused Bias + GELU activation
 // x: input tensor (receives result in-place)
 // bias: bias vector (size = hidden_dim, broadcasted across batch)

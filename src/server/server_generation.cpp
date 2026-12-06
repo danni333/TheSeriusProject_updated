@@ -514,9 +514,10 @@ void truncate_kv_cache(infer::KVCache &cache, size_t len)
 
 /// Prefill `ids` into `cache`, reusing the longest prefix already present
 /// (tracked via `kv_ids`, the token sequence the cache currently holds).
-/// Fresh prompts go through the batched prefill (CUDA on GPU models);
-/// only a non-empty suffix is forwarded one token at a time — the
-/// single-token path dispatches to the CUDA decode graph for GPU models.
+/// Fresh prompts go through the batched prefill; suffixes go through the
+/// chunked continuation prefill on GPU full-offload models (attention
+/// covers the cached prefix), or per-token decode as the fallback — the
+/// single-token path dispatches to the CUDA decode graph.
 /// Returns the logits row for the last prompt position.
 core::Tensor prefill_llama(const model::LLaMAModel &model, const std::vector<TokenId> &ids, infer::KVCache &cache,
                            std::vector<TokenId> *kv_ids)
@@ -528,28 +529,47 @@ core::Tensor prefill_llama(const model::LLaMAModel &model, const std::vector<Tok
     // Always forward at least the last prompt token: its logits are needed
     // to sample the first generated token, and they are not stored.
     const size_t start = std::min(prefix, ids.size() - 1);
-
-    // Batched prefill when it wins: fresh prompts always, and prompts whose
-    // reusable prefix is small relative to the suffix — the CUDA/CPU
-    // batched implementations assume positions start at 0 and attend only
-    // within the forwarded block, so a mid-sequence suffix cannot use them.
-    // Recomputing a small prefix batched is still far cheaper than
-    // per-token decode (~3ms/token even under the CUDA graph): a mostly
-    // new 1.7k-token prompt dropped from ~6s to ~0.3s. Large shared
-    // prefixes (multi-turn history) keep the per-token suffix path,
-    // where reuse actually pays off.
     const size_t suffix = ids.size() - start;
-    const bool use_batched = ids.size() > 8 && (start == 0 || suffix * 8 > ids.size());
-    if (use_batched) {
-        truncate_kv_cache(cache, 0);
+
+    auto forward_all_batched = [&]() -> core::Tensor {
         core::Tensor ids_t({ids.size()});
         for (size_t i = 0; i < ids.size(); ++i) {
             ids_t[i] = static_cast<float>(ids[i]);
         }
         return infer::llama_forward_inference_last(model, ids_t, &cache);
+    };
+
+    // Fresh prompt: full batched prefill (CUDA on GPU models).
+    if (start == 0 && ids.size() > 8) {
+        truncate_kv_cache(cache, 0);
+        return forward_all_batched();
     }
 
     truncate_kv_cache(cache, start);
+
+    // Continuation with a reused prefix: chunked GPU prefill forwards the
+    // suffix while attending to the cached KV — far cheaper than per-token
+    // decode (~3ms/token under the CUDA graph) for anything but tiny
+    // suffixes, and it preserves the prefix reuse that re-prefilling would
+    // waste. Returns empty on CPU/partial-offload models.
+    if (suffix >= 32) {
+        core::Tensor suffix_ids({suffix});
+        for (size_t i = 0; i < suffix; ++i) {
+            suffix_ids[i] = static_cast<float>(ids[start + i]);
+        }
+        core::Tensor logits = infer::llama_forward_prefill_continue_last(model, suffix_ids, &cache);
+        if (logits.size() > 0) {
+            return logits;
+        }
+        // Chunked unavailable: for lopsided prompts (tiny reusable prefix,
+        // large suffix) recomputing everything batched still wins over
+        // per-token decode.
+        if (suffix * 8 > ids.size() && ids.size() > 8) {
+            truncate_kv_cache(cache, 0);
+            return forward_all_batched();
+        }
+    }
+
     core::Tensor last_logits({0});
     for (size_t i = start; i < ids.size(); ++i) {
         last_logits = infer::llama_forward_single_token(model, static_cast<int>(ids[i]), i, &cache);

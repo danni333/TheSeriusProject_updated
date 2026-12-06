@@ -1327,6 +1327,7 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
 #ifdef SERIUS_USE_CUDA
 Tensor llama_forward_cuda(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache);
 Tensor llama_forward_cuda_last(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache);
+Tensor llama_forward_cuda_continue_last(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache);
 Tensor llama_forward_single_token_cuda(const model::LLaMAModel &model, int token_id, size_t pos, KVCache *cache);
 Tensor llama_forward_single_token_cuda_prefix(const model::LLaMAModel &model, int token_id, size_t pos, KVCache *cache,
                                               size_t n_gpu_layers, float *hidden_out, size_t hidden_size);
@@ -1521,6 +1522,20 @@ Tensor llama_forward_inference_last(const model::LLaMAModel &model, const Tensor
     const float *src = logits.data() + (rows - 1) * vocab;
     std::copy(src, src + vocab, out.data());
     return out;
+}
+
+Tensor llama_forward_prefill_continue_last(const model::LLaMAModel &model, const Tensor &token_ids,
+                                           KVCache *cache)
+{
+    enable_ftz_daz_once();
+#ifdef SERIUS_USE_CUDA
+    if (partial_gpu_layers(model) == 0 && model.embed_tokens() && model.embed_tokens()->data.is_gpu()) {
+        return llama_forward_cuda_continue_last(model, token_ids, cache);
+    }
+#endif
+    // CPU and partial-offload models keep the per-token continuation path:
+    // their batched prefills assume positions start at 0.
+    return Tensor({0});
 }
 
 /// CPU suffix for partial GPU offload: continues the residual stream at

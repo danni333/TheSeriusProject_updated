@@ -188,6 +188,67 @@ __global__ void fused_masked_softmax_kernel(T *x, const float *mask, int batch_h
     }
 }
 
+// Chunked-prefill variant: query row q_idx (local) sits at absolute
+// position kv_offset + q_idx and may attend keys [0, kv_offset + q_idx].
+// With kv_offset == 0 this reduces to the plain causal mask.
+template <typename T>
+__global__ void fused_masked_softmax_kv_kernel(T *x, int batch_heads, int seq_q, int seq_k, int kv_offset,
+                                               float scale)
+{
+    int batch_head = blockIdx.x;
+    int q_idx = blockIdx.y;
+    int tid = threadIdx.x;
+
+    int row_offset = (batch_head * seq_q + q_idx) * seq_k;
+    const int k_limit = kv_offset + q_idx;  // keys j > k_limit are masked
+
+    float local_max = -1e30f;
+    for (int i = tid; i < seq_k; i += blockDim.x) {
+        if (i > k_limit) continue;
+        float val = to_float(x[row_offset + i]) * scale;
+        local_max = fmaxf(local_max, val);
+    }
+    float max_val = reduce_block<float, true>(local_max);
+
+    float exp_sum = 0.0f;
+    for (int i = tid; i < seq_k; i += blockDim.x) {
+        if (i > k_limit) continue;
+        float val = expf(to_float(x[row_offset + i]) * scale - max_val);
+        exp_sum += val;
+    }
+    float total_sum = reduce_block<float, false>(exp_sum);
+
+    float inv_sum = (total_sum > 0.0f) ? (1.0f / total_sum) : 0.0f;
+    for (int i = tid; i < seq_k; i += blockDim.x) {
+        if (i > k_limit) {
+            x[row_offset + i] = (T)0.0f;
+        } else {
+            float val = expf(to_float(x[row_offset + i]) * scale - max_val);
+            x[row_offset + i] = (T)(val * inv_sum);
+        }
+    }
+}
+
+void fused_masked_softmax_kv(void *x, size_t batch_heads, size_t seq_q, size_t seq_k, size_t kv_offset,
+                             DType dtype, float scale, cudaStream_t stream)
+{
+    if (!x || batch_heads == 0 || seq_q == 0 || seq_k == 0) return;
+    dim3 grid((unsigned int)batch_heads, (unsigned int)seq_q);
+    int threads = (seq_k < 1024) ? ((int)(seq_k + 31) / 32 * 32) : 1024;
+    const int kvo = (int)kv_offset;
+
+    if (dtype == DType::Float16) {
+        fused_masked_softmax_kv_kernel<<<grid, threads, 0, stream>>>((__half *)x, (int)batch_heads, (int)seq_q,
+                                                                    (int)seq_k, kvo, scale);
+    } else if (dtype == DType::BFloat16) {
+        fused_masked_softmax_kv_kernel<<<grid, threads, 0, stream>>>((__nv_bfloat16 *)x, (int)batch_heads,
+                                                                    (int)seq_q, (int)seq_k, kvo, scale);
+    } else {
+        fused_masked_softmax_kv_kernel<<<grid, threads, 0, stream>>>((float *)x, (int)batch_heads, (int)seq_q,
+                                                                    (int)seq_k, kvo, scale);
+    }
+}
+
 void fused_masked_softmax(void *x, const void *mask, size_t batch_heads, size_t seq_q, size_t seq_k, DType dtype,
                           float scale, cudaStream_t stream)
 {

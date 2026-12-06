@@ -119,6 +119,9 @@ class LlamaGenScheduler
         int pending_id = -1;     // sampled token awaiting acceptance
         core::Tensor pending_logits;  // logits that produced pending_id
         int to_feed = -1;        // accepted token to feed this iteration
+        /// Token ids whose KV is currently in `cache` (prompt + fed
+        /// generated tokens). Invariant: size == layers[0].current_len.
+        std::vector<TokenId> seq_ids;
         bool active = false;     // past prefill, in decode rotation
         std::unique_ptr<ChatSseFormatter> fmt;  // SSE formatting (stream slots)
         std::vector<TokenLogprob> logprobs;     // non-stream logprob entries
@@ -141,6 +144,19 @@ class LlamaGenScheduler
     void set_slot_running(Slot &s, bool on);
     bool slot_expired(const Slot &s) const;
 
+    /// Prefix KV reuse across requests: finished slots donate their KVCache
+    /// (zero-copy move); admit_one takes the best-matching entry and lets
+    /// prefill_llama continue from the shared prefix (chunked GPU path).
+    /// Entries are single-use — a divergent request replaces the branch.
+    struct PrefixEntry
+    {
+        std::vector<TokenId> ids;  // prompt + fed tokens held by `cache`
+        std::unique_ptr<infer::KVCache> cache;
+    };
+    void store_prefix_entry(Slot &s);
+    static size_t kv_cache_bytes(const infer::KVCache &cache);
+    static size_t prefix_common_len(const std::vector<TokenId> &a, const std::vector<TokenId> &b);
+
     model::LLaMAModel &model_;
     BPETokenizer &tokenizer_;
     size_t max_batch_;
@@ -154,6 +170,13 @@ class LlamaGenScheduler
     std::vector<std::shared_ptr<Slot>> active_;
     bool stop_ = false;
     std::thread thread_;
+
+    // Prefix cache state — scheduler thread only, no locking needed.
+    std::deque<PrefixEntry> prefix_entries_;
+    size_t prefix_bytes_ = 0;
+    bool prefix_cache_on_ = true;
+    size_t prefix_max_entries_ = 8;
+    size_t prefix_max_bytes_ = 1ULL << 30;  // 1 GiB
 };
 
 /// Consumer helpers: block until the slot reaches its terminal state.

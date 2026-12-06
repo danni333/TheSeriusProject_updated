@@ -429,7 +429,7 @@ static void cuda_dev_to_host_f32(float *dst, const void *src, size_t count, hal:
 static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache,
                                       bool last_only, size_t layer_begin = 0, size_t layer_end = SIZE_MAX,
                                       [[maybe_unused]] float *hidden_host_out = nullptr,
-                                      [[maybe_unused]] size_t hidden_out_elems = 0)
+                                      [[maybe_unused]] size_t hidden_out_elems = 0, bool emit_logits = true)
 {
     const auto &cfg = model.config();
     const size_t seq_len = token_ids.size(), hidden = cfg.hidden_size, n_heads = cfg.num_attention_heads;
@@ -471,19 +471,32 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
     const FusedPrefillW *fpw = fused_prefill_weights(model, dtype);
     const size_t lay_b = std::min(layer_begin, model.layers().size());
     const size_t lay_e = std::min(layer_end, model.layers().size());
+
+    // Chunked-prefill support: when the KV cache already holds `pos_begin`
+    // positions (server reuses a prompt prefix), this forward continues at
+    // absolute position pos_begin and attention must cover all kv_total =
+    // pos_begin + seq_len cached rows — not just the new block. pos_begin is
+    // uniform across layers (truncate_kv_cache / decode maintain that).
+    const size_t pos_begin =
+        (cache != nullptr && lay_b < cache->layers.size()) ? cache->layers[lay_b].current_len : 0;
+    const size_t kv_total = pos_begin + seq_len;
+    const bool chunked_attn = (pos_begin > 0);
+
     const bool qpf = (dtype == hal::DType::Float16) && quant_prefill_ready_range(model, lay_b, lay_e);
     QuantPrefillScratch &qps = quant_prefill_scratch();
 
     // Persistent attention scratch: allocated once instead of ~10 tensors per
     // layer (each Tensor ctor memsets its host buffer — hundreds of MB of
-    // wasted page faults per prefill otherwise).
-    Tensor scores = Tensor::gpu_only({n_heads, seq_len, seq_len}, dtype);
+    // wasted page faults per prefill otherwise). K/V-side buffers are sized
+    // for kv_total rows so the chunked path can attend the whole cache;
+    // with pos_begin == 0, kv_total == seq_len and sizes are unchanged.
+    Tensor scores = Tensor::gpu_only({n_heads, seq_len, kv_total}, dtype);
     Tensor q_hs_buf = Tensor::gpu_only({n_heads, seq_len, head_dim}, dtype);
-    Tensor v_hs_buf = Tensor::gpu_only({n_heads, seq_len, head_dim}, dtype);
-    Tensor kT_buf = Tensor::gpu_only({n_heads, head_dim, seq_len}, dtype);
+    Tensor v_hs_buf = Tensor::gpu_only({n_heads, kv_total, head_dim}, dtype);
+    Tensor kT_buf = Tensor::gpu_only({n_heads, head_dim, kv_total}, dtype);
     Tensor ctx_hs_buf = Tensor::gpu_only({n_heads, seq_len, head_dim}, dtype);
-    Tensor v_rep_buf = Tensor::gpu_only({seq_len, n_heads, head_dim}, dtype);
-    Tensor k_rep_buf = Tensor::gpu_only({seq_len, n_heads, head_dim}, dtype);
+    Tensor v_rep_buf = Tensor::gpu_only({kv_total, n_heads, head_dim}, dtype);
+    Tensor k_rep_buf = Tensor::gpu_only({kv_total, n_heads, head_dim}, dtype);
     // attention_out ({seq, hidden}) has the same contiguous layout as
     // {seq, n_heads, head_dim} — copy_layout writes straight into it.
 
@@ -590,8 +603,8 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
         if (blk->v_bias) {
             hal::add_row_bias(value_buf.raw_data_gpu(), blk->v_bias->data.raw_data_gpu(), seq_len, kv_dim, dtype);
         }
-        hal::rope(query_buf.raw_data_gpu(), head_dim, seq_len, n_heads, rope_base, 0, dtype);
-        hal::rope(key_buf.raw_data_gpu(), head_dim, seq_len, n_kv_heads, rope_base, 0, dtype);
+        hal::rope(query_buf.raw_data_gpu(), head_dim, seq_len, n_heads, rope_base, (int)pos_begin, dtype);
+        hal::rope(key_buf.raw_data_gpu(), head_dim, seq_len, n_kv_heads, rope_base, (int)pos_begin, dtype);
         query_buf.mark_dirty(Tensor::DataLocation::GPU);
         key_buf.mark_dirty(Tensor::DataLocation::GPU);
         // Pre-scale Q by 1/sqrt(head_dim): keeps attention scores inside the
@@ -614,31 +627,40 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
 
         // Attention with persistent scratch: transpose+contiguous chains are
         // replaced by copy_layout into preallocated buffers (no per-layer
-        // Tensor churn / host memset).
+        // Tensor churn / host memset). seq_k is the K/V row count: seq_len
+        // for a fresh prefill, kv_total when continuing a cached prefix.
+        const size_t seq_k = chunked_attn ? kv_total : seq_len;
         {
             // Q: {seq, n_heads, hd} -> {n_heads, seq, hd} in q_hs_buf
             Tensor qv = query_buf.reshape({seq_len, n_heads, head_dim}).transpose(0, 1);
             hal::copy_layout(q_hs_buf.raw_data_gpu(), qv.raw_data_gpu(), qv.shape().data(), qv.strides().data(),
                              qv.ndim(), dtype);
 
-            // K/V: expand GQA into {seq, n_heads, hd} rep buffers, then copy
-            // to the {n_heads, seq, hd} (v) and {n_heads, hd, seq} (k) layouts
-            // the batched GEMMs expect.
+            // K/V: expand GQA into {seq_k, n_heads, hd} rep buffers, then copy
+            // to the {n_heads, seq_k, hd} (v) and {n_heads, hd, seq_k} (k)
+            // layouts the batched GEMMs expect. seq_k is seq_len for a fresh
+            // prefill; for a chunked continuation the K/V written to the
+            // per-layer cache above already cover all kv_total rows, so the
+            // source is the cache itself (prefix + new block contiguous).
+            void *k_src = chunked_attn ? cache->layers[layer_idx].k.raw_data_gpu() : key_buf.raw_data_gpu();
+            void *v_src = chunked_attn ? cache->layers[layer_idx].v.raw_data_gpu() : value_buf.raw_data_gpu();
             if (n_kv_heads < n_heads) {
-                hal::repeat_kv(k_rep_buf.raw_data_gpu(), key_buf.raw_data_gpu(), seq_len, n_heads, n_kv_heads, head_dim,
-                               dtype);
-                hal::repeat_kv(v_rep_buf.raw_data_gpu(), value_buf.raw_data_gpu(), seq_len, n_heads, n_kv_heads,
-                               head_dim, dtype);
-                Tensor kt = k_rep_buf.transpose(0, 1);  // {nh, seq, hd}
+                hal::repeat_kv(k_rep_buf.raw_data_gpu(), k_src, seq_k, n_heads, n_kv_heads, head_dim, dtype);
+                hal::repeat_kv(v_rep_buf.raw_data_gpu(), v_src, seq_k, n_heads, n_kv_heads, head_dim, dtype);
+                Tensor kt = k_rep_buf.transpose(0, 1);  // {nh, seq_k, hd}
                 Tensor vt = v_rep_buf.transpose(0, 1);
                 hal::copy_layout(v_hs_buf.raw_data_gpu(), vt.raw_data_gpu(), vt.shape().data(), vt.strides().data(),
                                  vt.ndim(), dtype);
-                Tensor ktt = kt.transpose(1, 2);  // {nh, hd, seq}
+                Tensor ktt = kt.transpose(1, 2);  // {nh, hd, seq_k}
                 hal::copy_layout(kT_buf.raw_data_gpu(), ktt.raw_data_gpu(), ktt.shape().data(), ktt.strides().data(),
                                  ktt.ndim(), dtype);
             } else {
-                Tensor kt = key_buf.reshape({seq_len, n_heads, head_dim}).transpose(0, 1);
-                Tensor vt = value_buf.reshape({seq_len, n_heads, head_dim}).transpose(0, 1);
+                Tensor ks = chunked_attn ? Tensor::gpu_view(k_src, {seq_k, n_heads, head_dim}, dtype)
+                                         : key_buf.reshape({seq_len, n_heads, head_dim});
+                Tensor vs = chunked_attn ? Tensor::gpu_view(v_src, {seq_k, n_heads, head_dim}, dtype)
+                                         : value_buf.reshape({seq_len, n_heads, head_dim});
+                Tensor kt = ks.transpose(0, 1);
+                Tensor vt = vs.transpose(0, 1);
                 hal::copy_layout(v_hs_buf.raw_data_gpu(), vt.raw_data_gpu(), vt.shape().data(), vt.strides().data(),
                                  vt.ndim(), dtype);
                 Tensor ktt = kt.transpose(1, 2);
@@ -650,13 +672,21 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
         float scale = (dtype == hal::DType::Float32) ? (1.0F / std::sqrt(static_cast<float>(head_dim))) : 1.0F;
         {
             Tensor q_t = Tensor::gpu_view(q_hs_buf.raw_data_gpu(), {n_heads, seq_len, head_dim}, dtype);
-            Tensor kT_t = Tensor::gpu_view(kT_buf.raw_data_gpu(), {n_heads, head_dim, seq_len}, dtype);
+            Tensor kT_t = Tensor::gpu_view(kT_buf.raw_data_gpu(), {n_heads, head_dim, seq_k}, dtype);
             core::blas::batched_matmul(q_t, kT_t, scores);
         }
-        // mask=nullptr → the kernel applies causal masking (i > q_idx) itself.
-        hal::fused_masked_softmax(scores.raw_data_gpu(), nullptr, n_heads, seq_len, seq_len, dtype, scale);
+        if (chunked_attn) {
+            // Query row q attends keys [0, pos_begin + q]: the whole cached
+            // prefix plus the causal part of the new block.
+            hal::fused_masked_softmax_kv(scores.raw_data_gpu(), n_heads, seq_len, seq_k, pos_begin, dtype, scale);
+        } else {
+            // mask=nullptr → the kernel applies causal masking (i > q_idx) itself.
+            hal::fused_masked_softmax(scores.raw_data_gpu(), nullptr, n_heads, seq_len, seq_k, dtype, scale);
+        }
 
-        if (want_attn_hook) {
+        // The attention_row hook assumes a square {seq, seq} score matrix;
+        // chunked prefill produces {seq, kv_total} — skip it there.
+        if (want_attn_hook && !chunked_attn) {
             // scores is {n_heads, seq, seq} row-major; row q attends to
             // positions [0, q] under the causal mask applied above.
             cuda_dev_to_host_f32(hook_scores_host.data(), scores.raw_data_gpu(), hook_scores_host.size(), dtype,
@@ -670,7 +700,7 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
         }
 
         {
-            Tensor v_t = Tensor::gpu_view(v_hs_buf.raw_data_gpu(), {n_heads, seq_len, head_dim}, dtype);
+            Tensor v_t = Tensor::gpu_view(v_hs_buf.raw_data_gpu(), {n_heads, seq_k, head_dim}, dtype);
             Tensor ctx_t = Tensor::gpu_view(ctx_hs_buf.raw_data_gpu(), {n_heads, seq_len, head_dim}, dtype);
             core::blas::batched_matmul(scores, v_t, ctx_t);
             // context {nh, seq, hd} -> attention_out {seq, hidden}
@@ -737,6 +767,12 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
     if (hidden_host_out != nullptr) {
         CHECK_CUDA(cudaMemcpy(hidden_host_out, hidden_states_gpu.raw_data_gpu(),
                               hidden_out_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        return Tensor({0});
+    }
+
+    // Intermediate chunk of a chunked continuation: the residual stream is
+    // already written back to the KV cache; skip final norm + lm_head.
+    if (!emit_logits) {
         return Tensor({0});
     }
 
@@ -837,6 +873,54 @@ Tensor llama_forward_cuda(const model::LLaMAModel &model, const Tensor &token_id
 Tensor llama_forward_cuda_last(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache)
 {
     return llama_forward_cuda_impl(model, token_ids, cache, true);
+}
+
+/// Chunked continuation prefill: `token_ids` are the NEW suffix tokens and
+/// `cache` already holds pos_begin prefix positions per layer. The suffix is
+/// forwarded in chunks so the {n_heads, chunk, kv_total} score matrix stays
+/// bounded; each chunk attends to the whole cache (fused_masked_softmax_kv).
+/// Returns the last-position logits, or an empty tensor when the KV scratch
+/// would exceed the memory budget (caller falls back to per-token decode).
+Tensor llama_forward_cuda_continue_last(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache)
+{
+    if (cache == nullptr || cache->layers.empty() || token_ids.size() < 2) {
+        return Tensor({0});
+    }
+    const size_t pos_begin = cache->layers[0].current_len;
+    if (pos_begin == 0) {
+        return Tensor({0});  // nothing cached — caller should use fresh prefill
+    }
+    const auto &cfg = model.config();
+    const size_t n_heads = cfg.num_attention_heads;
+    const size_t hidden = cfg.hidden_size;
+    const hal::DType dtype = model.embed_tokens()->data.dtype();
+    const double esz = static_cast<double>(get_dtype_size(dtype));
+
+    const size_t n = token_ids.size();
+    const size_t kv_max = pos_begin + n;  // deepest the cache gets
+    // Bound the score matrix {n_heads, chunk, kv} to ~384 MiB.
+    const double score_budget = 384.0 * 1024.0 * 1024.0;
+    size_t chunk_cap = (size_t)(score_budget / (n_heads * kv_max * esz));
+    chunk_cap = std::max<size_t>(32, std::min<size_t>(chunk_cap, 1024));
+    // Bound the expanded K/V scratch (~4 buffers of kv_total*hidden elems).
+    const double scratch_budget = 1.5 * 1024.0 * 1024.0 * 1024.0;
+    if (4.0 * kv_max * hidden * esz > scratch_budget) {
+        return Tensor({0});
+    }
+
+    size_t off = 0;
+    Tensor last({0});
+    while (off < n) {
+        const size_t chunk = std::min(chunk_cap, n - off);
+        Tensor ids({chunk});
+        for (size_t i = 0; i < chunk; ++i) {
+            ids[i] = token_ids[off + i];
+        }
+        const bool is_last = (off + chunk == n);
+        last = llama_forward_cuda_impl(model, ids, cache, is_last, 0, SIZE_MAX, nullptr, 0, is_last);
+        off += chunk;
+    }
+    return last;
 }
 
 // --- CUDA Graph decode path ---

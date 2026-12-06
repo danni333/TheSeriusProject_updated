@@ -830,6 +830,152 @@ TEST(DenseFp16GraphRealGGUFTest, GraphMatchesEagerOnGPU) {
     std::cerr << "[dense-graph] worst max_diff=" << worst_diff << "\n";
 }
 
+TEST(ChunkedPrefillRealGGUFTest, ContinueMatchesFullPrefillOnGPU) {
+    // Chunked continuation prefill: prefix through the normal batched path,
+    // suffix through llama_forward_prefill_continue_last (attention over the
+    // cached KV). The last-position logits and a follow-up decode step must
+    // match a single full batched prefill of the same token sequence.
+    const char *env_path = nullptr;
+    size_t env_len = 0;
+    getenv_s(&env_len, nullptr, 0, "SERIUS_TEST_GGUF");
+    std::string env_buf;
+    if (env_len > 0) {
+        env_buf.resize(env_len);
+        getenv_s(&env_len, env_buf.data(), env_buf.size(), "SERIUS_TEST_GGUF");
+        env_path = env_buf.c_str();
+    }
+    const std::string gguf = env_path && env_path[0]
+        ? env_path
+        : "../models/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf";
+    if (!std::filesystem::exists(gguf)) { GTEST_SKIP() << "model file missing"; }
+#ifndef SERIUS_USE_CUDA
+    GTEST_SKIP() << "CUDA not enabled";
+#endif
+
+    const auto mc = serius::io::gguf_to_model_config(gguf);
+    ASSERT_GT(mc.vocab_size, 0u);
+    model::LLamaConfig cfg;
+    cfg.vocab_size = mc.vocab_size;
+    cfg.hidden_size = mc.d_model;
+    cfg.num_hidden_layers = mc.n_layers;
+    cfg.num_attention_heads = mc.n_heads;
+    cfg.num_key_value_heads = mc.n_kv_heads;
+    cfg.intermediate_size = mc.d_ff;
+    cfg.max_position_embeddings = mc.max_seq_len;
+    cfg.rope_theta = mc.rope_theta;
+    cfg.rms_norm_eps = mc.rms_norm_eps;
+
+    model::LLaMAModel model(cfg);
+    ASSERT_TRUE(serius::io::load_llama_weights_from_gguf_file(gguf, &model));
+    ASSERT_TRUE(offload_llama_model_to_gpu(model));
+    ASSERT_TRUE(model.embed_tokens()->data.is_gpu());
+
+    // Prefix + suffix sized so the suffix crosses the 1024-token chunk cap
+    // and exercises the multi-chunk loop.
+    constexpr size_t kPrefix = 384;
+    constexpr size_t kSuffix = 1200;
+    constexpr size_t kTotal = kPrefix + kSuffix;
+
+    // Token id at absolute sequence position `pos`: make_ids(start, n)
+    // yields the ids for positions [start, start+n) — matching all_ids.
+    auto make_ids = [](size_t start, size_t n) {
+        Tensor t({n});
+        for (size_t i = 0; i < n; ++i) t[i] = static_cast<float>(2000 + (start + i) * 7);
+        return t;
+    };
+
+    // Reference: one full batched prefill.
+    KVCache cache_full;
+    Tensor all_ids = make_ids(0, kTotal);
+    Tensor ref_logits = llama_forward_inference_last(model, all_ids, &cache_full);
+    ASSERT_GT(ref_logits.size(), 0u);
+
+    // Chunked: prefix batched, then suffix via the continuation path.
+    KVCache cache_part;
+    Tensor prefix_ids = make_ids(0, kPrefix);
+    (void)llama_forward_inference_last(model, prefix_ids, &cache_part);
+    Tensor suffix_ids = make_ids(kPrefix, kSuffix);
+    Tensor cont_logits = llama_forward_prefill_continue_last(model, suffix_ids, &cache_part);
+    ASSERT_GT(cont_logits.size(), 0u) << "chunked continuation returned empty";
+    ASSERT_EQ(cont_logits.shape(), ref_logits.shape());
+
+    double max_diff = 0.0;
+    int arg_ref = 0, arg_cont = 0;
+    for (size_t v = 1; v < ref_logits.size(); ++v) {
+        const float a = ref_logits[v], b = cont_logits[v];
+        max_diff = std::max(max_diff, static_cast<double>(std::fabs(a - b)));
+        if (a > ref_logits[arg_ref]) arg_ref = (int)v;
+        if (b > cont_logits[arg_cont]) arg_cont = (int)v;
+    }
+    std::cerr << "[chunked-prefill] logits max_diff=" << max_diff
+              << " argmax ref=" << arg_ref << " cont=" << arg_cont << "\n";
+    EXPECT_LT(max_diff, 0.1);
+    EXPECT_EQ(arg_ref, arg_cont);
+
+    // Per-row logits for the suffix through the chunked impl (all rows)
+    // vs the same rows of a full batched prefill — shows which query row
+    // diverges.
+    {
+        KVCache c_rows, c_full_rows;
+        Tensor pids = make_ids(0, kPrefix);
+        (void)llama_forward_inference_last(model, pids, &c_rows);
+        Tensor sids = make_ids(kPrefix, kSuffix);
+        Tensor rows_cont = llama_forward_inference(model, sids, &c_rows);  // {suffix, vocab}
+        Tensor rows_ref = llama_forward_inference(model, all_ids, &c_full_rows);  // {total, vocab}
+        ASSERT_EQ(rows_cont.shape()[0], kSuffix);
+        ASSERT_EQ(rows_ref.shape()[0], kTotal);
+        double worst = 0.0;
+        for (size_t r = 0; r < kSuffix; ++r) {
+            double d = 0.0;
+            for (size_t v = 0; v < rows_cont.shape()[1]; ++v) {
+                d = std::max(d, static_cast<double>(std::fabs(rows_cont[r * rows_cont.shape()[1] + v] -
+                                                       rows_ref[(kPrefix + r) * rows_ref.shape()[1] + v])));
+            }
+            worst = std::max(worst, d);
+        }
+        std::cerr << "[chunked-prefill] worst row max_diff=" << worst << "\n";
+        EXPECT_LT(worst, 0.1);
+    }
+
+    // Single-token continuation through the chunked impl path (seq_len=1,
+    // pos_begin=128) vs the decode path on an identical cache — isolates
+    // whether the chunked attention core is correct.
+    {
+        Tensor two({2});
+        two[0] = 4242.0f;
+        two[1] = 5151.0f;
+        KVCache c_a, c_b;
+        llama_forward_inference_last(model, all_ids, &c_a);
+        llama_forward_inference_last(model, all_ids, &c_b);
+        Tensor la = llama_forward_inference_last(model, two, &c_a);  // chunked seq=2
+        (void)llama_forward_single_token(model, 4242, (int)kTotal, &c_b);  // decode step 1
+        Tensor lb = llama_forward_single_token(model, 5151, (int)kTotal + 1, &c_b);  // decode step 2
+        ASSERT_GT(la.size(), 0u);
+        ASSERT_EQ(la.size(), lb.size());
+        double d1 = 0.0;
+        int a1 = 0, b1 = 0;
+        for (size_t v = 1; v < la.size(); ++v) {
+            d1 = std::max(d1, static_cast<double>(std::fabs(la[v] - lb[v])));
+            if (la[v] > la[a1]) a1 = (int)v;
+            if (lb[v] > lb[b1]) b1 = (int)v;
+        }
+        std::cerr << "[chunked-prefill] seq2 max_diff=" << d1 << " argmax " << a1 << " vs " << b1 << "\n";
+    }
+
+    // The caches must hold identical state: one decode step on each.
+    const int tok = 7000;
+    const size_t pos = kTotal;
+    Tensor dec_ref = llama_forward_single_token(model, tok, pos, &cache_full);
+    Tensor dec_cont = llama_forward_single_token(model, tok, pos, &cache_part);
+    ASSERT_EQ(dec_ref.size(), dec_cont.size());
+    double dec_diff = 0.0;
+    for (size_t v = 1; v < dec_ref.size(); ++v) {
+        dec_diff = std::max(dec_diff, static_cast<double>(std::fabs(dec_ref[v] - dec_cont[v])));
+    }
+    std::cerr << "[chunked-prefill] decode-step max_diff=" << dec_diff << "\n";
+    EXPECT_LT(dec_diff, 0.1);
+}
+
 int main(int argc, char **argv) {
     // These tests exercise the CPU batched prefill path; it is opt-in at
     // runtime (ctest also sets it via ENVIRONMENT in tests/CMakeLists.txt).

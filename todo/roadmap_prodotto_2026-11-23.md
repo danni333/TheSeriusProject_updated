@@ -384,8 +384,31 @@ decode) anche se il batching GPU arriva dopo.
   GPU, prompt 911 tok, greedy): **5.43s → 2.57s wall (~2.1x)**,
   output identico al path per-token (`SERIUS_PREFILL_BATCH=0` come
   riferimento). Multi-turn con prefisso condiviso grande invariato.
-  Residuo: chunked prefill vero (attention su KV esistente) per
-  suffissi grandi con prefisso riusato.
+- **Fatto (2026-12-06, Devin)** — **chunked prefill vero + prefix
+  reuse E2E**:
+  - Kernel `fused_masked_softmax_kvoffset` (softmax con bound causale
+    `q_idx + pos_begin + 1`) in `fused_kernels.cu`; `llama_forward_cuda_impl`
+    accetta `pos_begin` (RoPE offset, KV write a `current_len`, attention
+    su KV esistente via `kv_buf`/`kT_full`/`v_full` + `repeat_kv`);
+    `llama_forward_cuda_continue_last` chunka in `SERIUS_CHUNKED_MAX`
+    (default 1024); API pubblica `llama_forward_inference_last_at_pos`.
+  - `prefill_llama`: suffissi ≥32 con prefisso → chunked continuation;
+    fallback per-token / re-prefill batched secondo convenienza.
+  - **Prefix cache nello scheduler** (`gen_scheduler`): a `finish_slot`
+    il KVCache della slot viene "donato" a `prefix_entries_` (move
+    zero-copy, cap 8 entry / 1GiB, `SERIUS_PREFIX_CACHE=0` disabilita);
+    a `admit_one` la entry con longest-common-prefix ≥32 token viene
+    mossa nello slot e `prefill_llama` riceve `kv_ids` → solo il suffisso
+    viene prefiltato. `Slot::seq_ids` traccia prompt+token feedati
+    (invariante `current_len == seq_ids.size()` verificata a store).
+  - Verifiche: test `ChunkedPrefillRealGGUFTest` (multi-chunk 384+1024+176,
+    logits max_diff 0.022, argmax identici, decode-step diff 0.02);
+    E2E `serve --max-batch 4` con storico conversazionale condiviso:
+    `[sched] prefix reuse: 347 tokens`, r2 0.13s vs r1 0.34s, output
+    corretti ("6.", "8."). `ctest -R "Server|Scheduler|E2E"` 41/41.
+  - Corollario: `--max-batch>1` ora ha un vantaggio in più (slot attivi
+    con prompt simili). Residuo: prefix cache nel path non-scheduler
+    (`generate_llama` ha già `kv_ids` ma nessun store cross-request).
 
 ### 4. Partial offload performance — IN LAVORAZIONE (era: feature shipped rotta)
 - **2026-11-29 — modelli >VRAM (Q8_0) debuggati end-to-end**:
@@ -422,9 +445,9 @@ decode) anche se il batching GPU arriva dopo.
     Residuo possibile: `values`/`tensors` heap in gguf_loader,
     `lm_head_t` transpose copy, KV cache.
   - `SERIUS_MEMPROF=1` stampa private/WS dopo il load (in llama_loader).
-  - `SERIUS_GGUF_PACKED_ONLY=1` OBBLIGATORIO per modelli >~RAM/3:
-    altrimenti load fallisce (dense FP32 ~4B/param). Da valutare:
-    renderlo automatico su stima dimensione.
+  - **packed_only è ora automatico** (`gguf_packed_only_for`: stima
+    ~4B/param FP32 vs 40% RAM) — non serve più `SERIUS_GGUF_PACKED_ONLY=1`
+    per modelli grandi; la env resta come override.
   - **Conferma indipendente (2026-11-29, build-ninja)**: 7B Q8_0
     `--gpu-layers 16` + packed_only, prompt "Once upon a time", 24 tok:
     **0.78 tok/s** vs CPU-only **0.54 tok/s** → +45%; output coerente.
@@ -465,6 +488,21 @@ decode) anche se il batching GPU arriva dopo.
   preferibile.
 - Resta da fare: prefill batched prefisso (WS-A.2), misura modelli
   >VRAM con grafico.
+- **2026-12-06 — misure >VRAM auto-offload (RTX 3060 6GB, 24GB RAM,
+  `--gpu-layers auto`)**: Qwen2.5-7B Q8_0 (8GB) → **7/28 layer GPU**
+  (auto-fit più conservativo del manuale 16 di nov: KV+graph scratch
+  occupano VRAM). Decode warm **~0.44 tok/s** (40 tok in ~90s al netto
+  del prefill), prefill ~26 tok in ~2.5s. **Cold-start**: la prima
+  request dopo il load costa ~118s — page-fault warm-up dei ~6GB di
+  pesi CPU (RSS cresce a ~11.6GB); le successive sono normali.
+  **Picco transitorio di load misurato**: commit charge **58.7GB**
+  (peggio del ~46GB stimato — il pagefile cresce e alza il limite),
+  RAM fisica saturata **23.77/23.8GB**; steady-state post-load
+  RSS ~11.6GB, commit ~34GB → ~10GB living in pagefile → paging
+  residuo che contribuisce alla lentezza decode. La saturazione
+  fisica è il motivo per cui il processo agente muore per primo.
+  Residuo: identificare il buffer transitorio da ~30GB nel loader
+  (candidati: staging tensors→packed, lm_head transpose, KV init).
 - **2026-11-24 (Devin)**: prefisso packed-quant upgrade —
   `offload_llama_model_partial` ora carica i `QuantWeight` fused
   (Q4_0/Q4_1/Q8_0/Q4_K- aligned) dei layer GPU + **lm_head packed**,

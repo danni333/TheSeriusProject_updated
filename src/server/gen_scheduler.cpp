@@ -35,6 +35,14 @@ LlamaGenScheduler::LlamaGenScheduler(model::LLaMAModel &model, BPETokenizer &tok
     // would destroy+recapture the graph. Force the eager path for the
     // scheduler's lifetime (refcounted — other schedulers/models compose).
     infer::llama_decode_graphs_disable();
+    // Prefix KV reuse: on by default; SERIUS_PREFIX_CACHE=0 disables,
+    // SERIUS_PREFIX_CACHE_MAX overrides the entry cap.
+    if (const char *e = std::getenv("SERIUS_PREFIX_CACHE"); e && e[0] == '0') {
+        prefix_cache_on_ = false;
+    }
+    if (const char *e = std::getenv("SERIUS_PREFIX_CACHE_MAX"); e && e[0] != '\0') {
+        prefix_max_entries_ = static_cast<size_t>(std::atoi(e));
+    }
     thread_ = std::thread(&LlamaGenScheduler::run, this);
 }
 
@@ -207,15 +215,42 @@ void LlamaGenScheduler::admit_one(std::shared_ptr<Slot> s)
     set_slot_running(slot, true);
     slot.cache = std::make_unique<infer::KVCache>();
     slot.pos = slot.prompt_len;
+    slot.seq_ids = slot.pub->prompt_ids;
     const size_t vocab = model_.config().vocab_size;
     slot.tok_counts.assign(vocab, 0.0f);
     for (const TokenId id : slot.pub->prompt_ids)
         if (id >= 0 && static_cast<size_t>(id) < vocab)
             slot.tok_counts[static_cast<size_t>(id)] += 1.0f;
 
+    // Prefix reuse: take the best-matching cached KV (single-use move —
+    // the entry is consumed and re-stored extended at finish_slot).
+    std::vector<TokenId> kv_ids;
+    if (prefix_cache_on_ && !prefix_entries_.empty()) {
+        constexpr size_t kMinPrefix = 32;
+        size_t best = kMinPrefix - 1, best_i = prefix_entries_.size();
+        for (size_t i = 0; i < prefix_entries_.size(); ++i) {
+            const size_t p = prefix_common_len(slot.pub->prompt_ids, prefix_entries_[i].ids);
+            if (p > best) {
+                best = p;
+                best_i = i;
+            }
+        }
+        if (best_i != prefix_entries_.size()) {
+            PrefixEntry &e = prefix_entries_[best_i];
+            slot.cache = std::move(e.cache);
+            kv_ids = std::move(e.ids);
+            prefix_bytes_ -= kv_cache_bytes(*slot.cache);
+            prefix_entries_.erase(prefix_entries_.begin() + static_cast<long>(best_i));
+            if (std::getenv("SERIUS_SCHED_DEBUG")) {
+                spdlog::warn("[sched] prefix reuse: {} tokens", best);
+            }
+        }
+    }
+
     core::Tensor logits;
     try {
-        logits = prefill_llama(model_, slot.pub->prompt_ids, *slot.cache, nullptr);
+        logits = prefill_llama(model_, slot.pub->prompt_ids, *slot.cache,
+                               kv_ids.empty() ? nullptr : &kv_ids);
     } catch (...) {
         finish_slot(slot, "error");
         return;
@@ -296,6 +331,7 @@ void LlamaGenScheduler::decode_step()
         if (!logits_batch.empty()) {
             for (size_t i = 0; i < feed.size(); ++i) {
                 auto &s = feed[i];
+                s->seq_ids.push_back(static_cast<TokenId>(tokens[i]));
                 const auto &p = s->pub->params;
                 const std::vector<float> *counts = s->penalties_on ? &s->tok_counts : nullptr;
                 s->pending_id = sample_next_token(s->sampler, logits_batch[i], counts,
@@ -407,6 +443,52 @@ void LlamaGenScheduler::finish_slot(Slot &s, const std::string &reason)
     s.active = false;
     s.stopped = true;
     s.finish_reason = reason;
+    store_prefix_entry(s);
+}
+
+size_t LlamaGenScheduler::prefix_common_len(const std::vector<TokenId> &a, const std::vector<TokenId> &b)
+{
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) {
+        ++i;
+    }
+    return i;
+}
+
+size_t LlamaGenScheduler::kv_cache_bytes(const infer::KVCache &cache)
+{
+    // KV tensors are FP16 ([cap, kv_dim] per layer, k+v); k16/v16 vectors
+    // are the CPU FP16 path. Approximation is fine — this only feeds the
+    // soft byte cap.
+    size_t bytes = 0;
+    for (const auto &l : cache.layers) {
+        bytes += (l.k.size() + l.v.size()) * 2 + (l.k16.size() + l.v16.size()) * 2;
+    }
+    return bytes;
+}
+
+/// Donate the slot's KVCache to the prefix cache for future requests.
+/// Guards: enabled, non-empty cache, minimum length, and the invariant
+/// current_len == seq_ids.size() (a failed/partial prefill or decode
+/// error leaves them mismatched — such caches are dropped).
+void LlamaGenScheduler::store_prefix_entry(Slot &s)
+{
+    if (!prefix_cache_on_ || !s.cache || s.cache->layers.empty() || s.seq_ids.size() < 32) {
+        return;
+    }
+    if (s.cache->layers.front().current_len != s.seq_ids.size()) {
+        return;
+    }
+    PrefixEntry e{std::move(s.seq_ids), std::move(s.cache)};
+    prefix_bytes_ += kv_cache_bytes(*e.cache);
+    prefix_entries_.push_back(std::move(e));
+    while (prefix_entries_.size() > prefix_max_entries_ ||
+           (prefix_max_bytes_ > 0 && prefix_bytes_ > prefix_max_bytes_)) {
+        if (prefix_entries_.empty()) break;
+        prefix_bytes_ -= kv_cache_bytes(*prefix_entries_.front().cache);
+        prefix_entries_.pop_front();
+    }
 }
 
 void LlamaGenScheduler::push_chunk(Slot &s, const std::string &chunk)
