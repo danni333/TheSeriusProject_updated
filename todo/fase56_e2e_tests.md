@@ -203,12 +203,20 @@ public:
   8/8 test E2E verdi.
 
 **Rimasto:**
-- ~~1.5 Safety pipeline E2E~~ — **fatto**: `ServerConfig::enable_guardrails`
-  + `guardrail_phrases` cablati in `/v1/chat/completions` e
-  `/v1/completions` (input match → 400 `content_filter`; output match →
-  refusal `[blocked by guardrails]` + `finish_reason=content_filter`,
-  solo path non-stream). CLI: `serius serve --guardrails
-  --guardrail-phrases "a,b"`. Test: `ServerTest.GuardrailsBlockInput`.
+- ~~1.5 Safety pipeline E2E~~ — **fatto (2026-12-06, completato)**:
+  `ServerConfig::enable_guardrails` + `guardrail_phrases` cablati in
+  `/v1/chat/completions` e `/v1/completions` (input match → 400
+  `content_filter`; output match → refusal `[blocked by guardrails]` +
+  `finish_reason=content_filter`, solo path non-stream). CLI:
+  `serius serve --guardrails --guardrail-phrases "a,b"`.
+  Test: `ServerTest.GuardrailsBlockInput` (input, fallback path) +
+  **`E2ESafety.GuardrailsEndToEnd`** (2026-12-06: modello reale
+  smollm2-q4 su GPU/CPU path, prompt benigno → 200, prompt con
+  blocklist → 400 `content_filter` su entrambi gli endpoint, shape
+  errore OpenAI verificata). **Fix incluso**: `/v1/completions` non
+  applicava il check di input — ora sì (prima solo output-side).
 - Recall semantico multi-turno ("Marco") e verifica "output contiene 4"
   per "2+2": asserzioni troppo fragili su un 135M Q4 — da rivalutare con
   un modello più capace o mock deterministici.
+- **Stato 2026-12-06**: `test_e2e` 10/10 verdi (9 esistenti +
+  `E2ESafety.GuardrailsEndToEnd`).

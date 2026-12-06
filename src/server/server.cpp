@@ -181,6 +181,20 @@ T field_or(const nlohmann::json &body, const char *key, const T &fallback, bool 
     }
 }
 
+/// OpenAI-shaped error body {"error":{"message","type","param","code"}}.
+/// `param`/`code` are emitted as null when not applicable, matching the
+/// OpenAI API error schema.
+nlohmann::json openai_error_json(const std::string &message, const std::string &type,
+                                 const std::string &param = {}, const std::string &code = {})
+{
+    nlohmann::json err;
+    err["message"] = message;
+    err["type"] = type;
+    err["param"] = param.empty() ? nlohmann::json() : nlohmann::json(param);
+    err["code"] = code.empty() ? nlohmann::json() : nlohmann::json(code);
+    return nlohmann::json{{"error", err}};
+}
+
 /// Hard cap on client-requested completion length. Without it a single
 /// request (e.g. max_tokens = -1, which wraps to SIZE_MAX) pins
 /// inference_mutex_ — and the GPU — indefinitely.
@@ -1219,7 +1233,7 @@ void Server::setup_routes()
         }
         catch (const std::exception &) {
             res.status = 400;
-            res.set_content("{\"error\":{\"message\":\"Invalid JSON\"}}", "application/json");
+            res.set_content(openai_error_json("Invalid JSON", "invalid_request_error").dump(), "application/json");
             return;
         }
 
@@ -1259,15 +1273,25 @@ void Server::setup_routes()
         }
         if (!types_ok) {
             res.status = 400;
-            res.set_content("{\"error\":{\"message\":\"request fields have wrong JSON types\"}}", "application/json");
+            res.set_content(
+                openai_error_json("request fields have wrong JSON types", "invalid_request_error").dump(),
+                "application/json");
+            return;
+        }
+        // "user" is accepted for OpenAI parity (end-user id used upstream
+        // for abuse monitoring); it must be a string when present.
+        const auto user_it = body.find("user");
+        if (user_it != body.end() && !user_it->is_null() && !user_it->is_string()) {
+            res.status = 400;
+            res.set_content(openai_error_json("'user' must be a string", "invalid_request_error", "user").dump(),
+                            "application/json");
             return;
         }
         if (n_choices != 1) {
             res.status = 400;
             res.set_content(
-                nlohmann::json{{"error",
-                                {{"message", "n > 1 is not supported (single completion per request)"},
-                                 {"type", "invalid_request_error"}}}}
+                openai_error_json("n > 1 is not supported (single completion per request)",
+                                  "invalid_request_error", "n")
                     .dump(),
                 "application/json");
             return;
@@ -1279,11 +1303,9 @@ void Server::setup_routes()
 
         if (!has_messages && prompt_field.empty()) {
             res.status = 400;
-            res.set_content(
-                nlohmann::json{
-                    {"error", {{"message", "messages or prompt is required"}, {"type", "invalid_request_error"}}}}
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("messages or prompt is required", "invalid_request_error", "messages")
+                                .dump(),
+                            "application/json");
             return;
         }
         if (requested_model.empty()) {
@@ -1309,11 +1331,9 @@ void Server::setup_routes()
         }
         if (!model_available) {
             res.status = 404;
-            res.set_content(
-                nlohmann::json{
-                    {"error", {{"message", "model not found: " + requested_model}, {"type", "invalid_request_error"}}}}
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("model not found: " + requested_model, "invalid_request_error", "model")
+                                .dump(),
+                            "application/json");
             return;
         }
 
@@ -1336,26 +1356,27 @@ void Server::setup_routes()
             }
             if (!guardrails_.check_response(user_text)) {
                 res.status = 400;
-                res.set_content(
-                    nlohmann::json{{"error",
-                                    {{"message", "request blocked by guardrails"},
-                                     {"type", "content_filter"}}}}
-                        .dump(),
-                    "application/json");
+                res.set_content(openai_error_json("request blocked by guardrails", "content_filter").dump(),
+                                "application/json");
                 return;
             }
         }
 
         if (!std::isfinite(temp) || !std::isfinite(top_p)) {
             res.status = 400;
-            res.set_content("{\"error\":{\"message\":\"temperature/top_p must be finite\"}}", "application/json");
+            res.set_content(openai_error_json("temperature/top_p must be finite", "invalid_request_error",
+                                              "temperature")
+                                .dump(),
+                            "application/json");
             return;
         }
         if (frequency_penalty < -2.0f || frequency_penalty > 2.0f || presence_penalty < -2.0f ||
             presence_penalty > 2.0f) {
             res.status = 400;
             res.set_content(
-                "{\"error\":{\"message\":\"frequency_penalty/presence_penalty must be in [-2, 2]\"}}",
+                openai_error_json("frequency_penalty/presence_penalty must be in [-2, 2]",
+                                  "invalid_request_error", "frequency_penalty")
+                    .dump(),
                 "application/json");
             return;
         }
@@ -1363,7 +1384,9 @@ void Server::setup_routes()
             (top_logprobs_raw > 0 && !want_logprobs)) {
             res.status = 400;
             res.set_content(
-                "{\"error\":{\"message\":\"top_logprobs must be in [0, 20] and requires logprobs:true\"}}",
+                openai_error_json("top_logprobs must be in [0, 20] and requires logprobs:true",
+                                  "invalid_request_error", "top_logprobs")
+                    .dump(),
                 "application/json");
             return;
         }
@@ -1373,9 +1396,7 @@ void Server::setup_routes()
             std::string rf_err;
             if (!parse_response_format(body, response_format, rf_err)) {
                 res.status = 400;
-                res.set_content(nlohmann::json{{"error",
-                                                {{"message", rf_err}, {"type", "invalid_request_error"}}}}
-                                    .dump(),
+                res.set_content(openai_error_json(rf_err, "invalid_request_error", "response_format").dump(),
                                 "application/json");
                 return;
             }
@@ -1404,9 +1425,8 @@ void Server::setup_routes()
             }
             if (rag_bad) {
                 res.status = 400;
-                res.set_content(
-                    "{\"error\":{\"message\":\"invalid 'rag' field\",\"type\":\"invalid_request_error\"}}",
-                    "application/json");
+                res.set_content(openai_error_json("invalid 'rag' field", "invalid_request_error", "rag").dump(),
+                                "application/json");
                 return;
             }
             if (rag_ && rag_on) {
@@ -1449,9 +1469,8 @@ void Server::setup_routes()
                 if (lm->llama && lm->tokenizer && prompt_exceeds_context(*lm->llama, *lm->tokenizer, prompt, max_new)) {
                     res.status = 400;
                     res.set_content(
-                        nlohmann::json{{"error",
-                                        {{"message", "prompt + max_tokens exceeds the model context window"},
-                                         {"type", "invalid_request_error"}}}}
+                        openai_error_json("prompt + max_tokens exceeds the model context window",
+                                          "invalid_request_error", "max_tokens")
                             .dump(),
                         "application/json");
                     return;
@@ -1495,10 +1514,7 @@ void Server::setup_routes()
                         if (sub.has_scheduler && !sub.slot) {
                             const std::string err =
                                 "data: " +
-                                nlohmann::json{{"error",
-                                                {{"message", "generation queue is full"},
-                                                 {"type", "server_busy"},
-                                                 {"code", "queue_full"}}}}
+                                openai_error_json("generation queue is full", "server_busy", "", "queue_full")
                                     .dump() +
                                 "\n\ndata: [DONE]\n\n";
                             sink.write(err.data(), err.size());
@@ -1554,13 +1570,8 @@ void Server::setup_routes()
             lock.unlock();
             metrics_->on_request_end(0.0f);
             res.status = 503;
-            res.set_content(
-                nlohmann::json{{"error",
-                                {{"message", "generation queue is full"},
-                                 {"type", "server_busy"},
-                                 {"code", "queue_full"}}}}
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("generation queue is full", "server_busy", "", "queue_full").dump(),
+                            "application/json");
             return;
         }
         const uint64_t wait_ms = timeout_ms > 0 ? timeout_ms : config_.slot_timeout_ms;
@@ -1621,13 +1632,8 @@ void Server::setup_routes()
 
         if (gen_res.finish_reason == "timeout") {
             res.status = 504;
-            res.set_content(
-                nlohmann::json{{"error",
-                                {{"message", "generation timed out"},
-                                 {"type", "timeout_error"},
-                                 {"code", "timeout"}}}}
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("generation timed out", "timeout_error", "", "timeout").dump(),
+                            "application/json");
             return;
         }
 
@@ -1670,7 +1676,7 @@ void Server::setup_routes()
         }
         catch (const std::exception &) {
             res.status = 400;
-            res.set_content("{\"error\":{\"message\":\"Invalid JSON\"}}", "application/json");
+            res.set_content(openai_error_json("Invalid JSON", "invalid_request_error").dump(), "application/json");
             return;
         }
 
@@ -1696,29 +1702,52 @@ void Server::setup_routes()
         }
         if (!types_ok) {
             res.status = 400;
-            res.set_content("{\"error\":{\"message\":\"request fields have wrong JSON types\"}}", "application/json");
+            res.set_content(
+                openai_error_json("request fields have wrong JSON types", "invalid_request_error").dump(),
+                "application/json");
+            return;
+        }
+        // "user" is accepted for OpenAI parity (end-user id used upstream
+        // for abuse monitoring); it must be a string when present.
+        const auto user_it = body.find("user");
+        if (user_it != body.end() && !user_it->is_null() && !user_it->is_string()) {
+            res.status = 400;
+            res.set_content(openai_error_json("'user' must be a string", "invalid_request_error", "user").dump(),
+                            "application/json");
+            return;
+        }
+        // Input-side guardrail, same as the chat endpoint: reject prompts
+        // matching a blocklisted phrase before any generation.
+        if (config_.enable_guardrails && !guardrails_.check_response(prompt)) {
+            res.status = 400;
+            res.set_content(openai_error_json("request blocked by guardrails", "content_filter").dump(),
+                            "application/json");
             return;
         }
         if (n_choices != 1) {
             res.status = 400;
             res.set_content(
-                nlohmann::json{{"error",
-                                {{"message", "n > 1 is not supported (single completion per request)"},
-                                 {"type", "invalid_request_error"}}}}
+                openai_error_json("n > 1 is not supported (single completion per request)",
+                                  "invalid_request_error", "n")
                     .dump(),
                 "application/json");
             return;
         }
         if (!std::isfinite(temp) || !std::isfinite(top_p)) {
             res.status = 400;
-            res.set_content("{\"error\":{\"message\":\"temperature/top_p must be finite\"}}", "application/json");
+            res.set_content(openai_error_json("temperature/top_p must be finite", "invalid_request_error",
+                                              "temperature")
+                                .dump(),
+                            "application/json");
             return;
         }
         if (frequency_penalty < -2.0f || frequency_penalty > 2.0f || presence_penalty < -2.0f ||
             presence_penalty > 2.0f) {
             res.status = 400;
             res.set_content(
-                "{\"error\":{\"message\":\"frequency_penalty/presence_penalty must be in [-2, 2]\"}}",
+                openai_error_json("frequency_penalty/presence_penalty must be in [-2, 2]",
+                                  "invalid_request_error", "frequency_penalty")
+                    .dump(),
                 "application/json");
             return;
         }
@@ -1726,7 +1755,9 @@ void Server::setup_routes()
             (top_logprobs_raw > 0 && !want_logprobs)) {
             res.status = 400;
             res.set_content(
-                "{\"error\":{\"message\":\"top_logprobs must be in [0, 20] and requires logprobs:true\"}}",
+                openai_error_json("top_logprobs must be in [0, 20] and requires logprobs:true",
+                                  "invalid_request_error", "top_logprobs")
+                    .dump(),
                 "application/json");
             return;
         }
@@ -1736,9 +1767,7 @@ void Server::setup_routes()
             std::string rf_err;
             if (!parse_response_format(body, response_format, rf_err)) {
                 res.status = 400;
-                res.set_content(nlohmann::json{{"error",
-                                                {{"message", rf_err}, {"type", "invalid_request_error"}}}}
-                                    .dump(),
+                res.set_content(openai_error_json(rf_err, "invalid_request_error", "response_format").dump(),
                                 "application/json");
                 return;
             }
@@ -1758,9 +1787,8 @@ void Server::setup_routes()
             LoadedModel *lm = find_model(requested_model);
             if (!lm && !(models_.empty() && requested_model == model_name_)) {
                 res.status = 404;
-                res.set_content(nlohmann::json{{"error",
-                                                {{"message", "model not found: " + requested_model},
-                                                 {"type", "invalid_request_error"}}}}
+                res.set_content(openai_error_json("model not found: " + requested_model,
+                                                  "invalid_request_error", "model")
                                     .dump(),
                                 "application/json");
                 return;
@@ -1768,9 +1796,8 @@ void Server::setup_routes()
             if (lm && lm->llama && lm->tokenizer &&
                 prompt_exceeds_context(*lm->llama, *lm->tokenizer, prompt, max_new)) {
                 res.status = 400;
-                res.set_content(nlohmann::json{{"error",
-                                                {{"message", "prompt + max_tokens exceeds the model context window"},
-                                                 {"type", "invalid_request_error"}}}}
+                res.set_content(openai_error_json("prompt + max_tokens exceeds the model context window",
+                                                  "invalid_request_error", "max_tokens")
                                     .dump(),
                                 "application/json");
                 return;
@@ -1812,10 +1839,7 @@ void Server::setup_routes()
                         if (sub.has_scheduler && !sub.slot) {
                             const std::string err =
                                 "data: " +
-                                nlohmann::json{{"error",
-                                                {{"message", "generation queue is full"},
-                                                 {"type", "server_busy"},
-                                                 {"code", "queue_full"}}}}
+                                openai_error_json("generation queue is full", "server_busy", "", "queue_full")
                                     .dump() +
                                 "\n\ndata: [DONE]\n\n";
                             sink.write(err.data(), err.size());
@@ -1869,13 +1893,8 @@ void Server::setup_routes()
             lock.unlock();
             metrics_->on_request_end(0.0f);
             res.status = 503;
-            res.set_content(
-                nlohmann::json{{"error",
-                                {{"message", "generation queue is full"},
-                                 {"type", "server_busy"},
-                                 {"code", "queue_full"}}}}
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("generation queue is full", "server_busy", "", "queue_full").dump(),
+                            "application/json");
             return;
         }
         const uint64_t wait_ms = timeout_ms > 0 ? timeout_ms : config_.slot_timeout_ms;
@@ -1925,13 +1944,8 @@ void Server::setup_routes()
 
         if (gen_res.finish_reason == "timeout") {
             res.status = 504;
-            res.set_content(
-                nlohmann::json{{"error",
-                                {{"message", "generation timed out"},
-                                 {"type", "timeout_error"},
-                                 {"code", "timeout"}}}}
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("generation timed out", "timeout_error", "", "timeout").dump(),
+                            "application/json");
             return;
         }
 

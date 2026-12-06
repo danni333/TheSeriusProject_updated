@@ -208,6 +208,72 @@ TEST(ServerTest, LiveLLaMAChatCompletion)
     server_thread.join();
 }
 
+TEST(ServerTest, UserParamAndOpenAIErrorShape)
+{
+    int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::model::LLamaConfig config;
+    config.vocab_size = 100;
+    config.hidden_size = 64;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 4;
+    config.intermediate_size = 128;
+    config.num_hidden_layers = 1;
+    config.max_position_embeddings = 64;
+
+    auto model = std::make_unique<serius::model::LLaMAModel>(config);
+    auto tokenizer = std::make_unique<serius::BPETokenizer>();
+
+    serius::server::Server server(static_cast<uint16_t>(port));
+    server.set_model_name("llama-err");
+    server.set_llama_model(std::move(model), std::move(tokenizer));
+
+    std::thread server_thread([&] { server.run(); });
+
+    httplib::Client client("127.0.0.1", port);
+    wait_for_server(client);
+
+    // "user" as a string is accepted (OpenAI parity: end-user id).
+    nlohmann::json ok_body = {
+        {"model", "llama-err"},
+        {"messages", {{{"role", "user"}, {"content", "Hi"}}}} ,
+        {"max_tokens", 4},
+        {"user", "alice"}
+    };
+    auto res_ok = client.Post("/v1/chat/completions", ok_body.dump(), "application/json");
+    ASSERT_TRUE(res_ok);
+    EXPECT_EQ(res_ok->status, 200);
+
+    // "user" with the wrong JSON type -> 400 naming the param.
+    nlohmann::json bad_user = ok_body;
+    bad_user["user"] = 123;
+    auto res_user = client.Post("/v1/chat/completions", bad_user.dump(), "application/json");
+    ASSERT_TRUE(res_user);
+    EXPECT_EQ(res_user->status, 400);
+    auto err_user = nlohmann::json::parse(res_user->body);
+    EXPECT_EQ(err_user["error"]["type"], "invalid_request_error");
+    EXPECT_EQ(err_user["error"]["param"], "user");
+    EXPECT_TRUE(err_user["error"].contains("code"));
+
+    // n>1 -> 400 with param "n"; missing input -> param "messages".
+    nlohmann::json bad_n = ok_body;
+    bad_n["n"] = 2;
+    auto res_n = client.Post("/v1/chat/completions", bad_n.dump(), "application/json");
+    ASSERT_TRUE(res_n);
+    EXPECT_EQ(res_n->status, 400);
+    EXPECT_EQ(nlohmann::json::parse(res_n->body)["error"]["param"], "n");
+
+    nlohmann::json no_input = {{"model", "llama-err"}, {"max_tokens", 4}};
+    auto res_no = client.Post("/v1/chat/completions", no_input.dump(), "application/json");
+    ASSERT_TRUE(res_no);
+    EXPECT_EQ(res_no->status, 400);
+    EXPECT_EQ(nlohmann::json::parse(res_no->body)["error"]["param"], "messages");
+
+    server.stop();
+    server_thread.join();
+}
+
 TEST(ServerTest, LiveLLaMAStreaming)
 {
     int port = find_free_port();

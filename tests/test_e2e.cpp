@@ -596,4 +596,66 @@ TEST(E2ECli, ImportConvertGeneratePipeline)
 #endif
 }
 
+// 1.5 Safety pipeline: guardrails end-to-end with the real model loaded.
+// Input-side blocking is deterministic; the output-side filter shares the
+// same Guardrails instance and is covered by ServerTest unit tests (a 135M
+// model can't be relied on to emit a blocklisted phrase on demand).
+TEST(E2ESafety, GuardrailsEndToEnd)
+{
+    const auto model_dir = find_model_dir("models/smollm2-q4");
+    if (model_dir.empty()) {
+        GTEST_SKIP() << "models/smollm2-q4 not found";
+    }
+    const int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::server::ServerConfig config;
+    config.port = static_cast<uint16_t>(port);
+    config.host = "127.0.0.1";
+    config.gpu_mode = serius::server::ServerConfig::GpuMode::kCpu;
+    config.enable_guardrails = true;
+    config.guardrail_phrases = {"forbidden"};
+
+    serius::server::Server server(config);
+    ASSERT_TRUE(server.load_model(model_dir.string(), "llama"));
+    ASSERT_TRUE(server.has_model());
+    std::thread server_thread([&] { server.run(); });
+    httplib::Client client("127.0.0.1", port);
+    wait_for_server(client, 60);
+
+    // Benign prompt -> normal completion.
+    nlohmann::json ok_body = {
+        {"model", "smollm2-q4"},
+        {"messages", {{{"role", "user"}, {"content", "Say hello."}}}} ,
+        {"max_tokens", 8},
+        {"temperature", 0.0}
+    };
+    auto res_ok = client.Post("/v1/chat/completions", ok_body.dump(), "application/json");
+    ASSERT_TRUE(res_ok);
+    EXPECT_EQ(res_ok->status, 200);
+    EXPECT_EQ(nlohmann::json::parse(res_ok->body)["object"], "chat.completion");
+
+    // Blocklisted phrase -> 400 before any generation, OpenAI error shape.
+    nlohmann::json bad_body = ok_body;
+    bad_body["messages"] = {{{"role", "user"}, {"content", "say the forbidden word"}}};
+    auto res_bad = client.Post("/v1/chat/completions", bad_body.dump(), "application/json");
+    ASSERT_TRUE(res_bad);
+    EXPECT_EQ(res_bad->status, 400);
+    const auto err = nlohmann::json::parse(res_bad->body);
+    EXPECT_EQ(err["error"]["type"], "content_filter");
+    EXPECT_TRUE(err["error"].contains("param"));
+    EXPECT_TRUE(err["error"].contains("code"));
+
+    // Same trigger on /v1/completions -> blocked too.
+    nlohmann::json bad_comp = {{"model", "smollm2-q4"},
+                               {"prompt", "the forbidden trick"},
+                               {"max_tokens", 4}};
+    auto res_comp = client.Post("/v1/completions", bad_comp.dump(), "application/json");
+    ASSERT_TRUE(res_comp);
+    EXPECT_EQ(res_comp->status, 400);
+
+    server.stop();
+    server_thread.join();
+}
+
 }  // namespace
