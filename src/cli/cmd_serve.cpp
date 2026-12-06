@@ -15,10 +15,22 @@
 #include "cli/download_progress.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <arpa/inet.h>
 #include <mach-o/dyld.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
@@ -72,6 +84,45 @@ std::string resolve_ui_dir(const std::string &requested)
         return exe_ui.string();
     }
     return "ui";
+}
+
+/// True when nothing is accepting TCP connections on 127.0.0.1:port.
+/// A connect() probe is used instead of bind(): on Windows a second bind to
+/// a specific address can succeed even while a wildcard listener holds the
+/// port, so bind-based checks produce false "free" results.
+/// Pre-flight check so `serve` fails fast on a busy port instead of
+/// loading a multi-GB model only to fail at bind time.
+bool port_bindable(uint16_t port)
+{
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return false;
+    }
+#endif
+    // INVALID_SOCKET is ~0u, which static_cast<int> maps to -1 on both
+    // Windows (LLP64) and POSIX.
+    const int fd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
+    if (fd < 0) {
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    // Loopback connect is immediate: refused when free, established when a
+    // server is listening.
+    const bool in_use = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
+#ifdef _WIN32
+    closesocket(static_cast<SOCKET>(fd));
+    WSACleanup();
+#else
+    ::close(fd);
+#endif
+    return !in_use;
 }
 
 }  // namespace
@@ -279,6 +330,12 @@ int cmd_serve(int argc, char **argv)
         std::cout << " (no model loaded — API returns fallback responses)";
     }
     std::cout << "\n";
+
+    if (!port_bindable(config.port)) {
+        std::cerr << "[Serius] Error: port " << config.port << " is already in use"
+                  << " — stop the existing server or pick another --port\n";
+        return 1;
+    }
 
     server::Server server(config);
     return server.run();

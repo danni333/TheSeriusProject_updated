@@ -60,6 +60,12 @@ ctest --output-on-failure
 4. **SIMD (AVX2/AVX512)**  
    Only add to existing `matmul_avx2.cpp` / `matmul_avx512.cpp` or keep same `COMPILE_FLAGS` for new files.
 
+## Long-running processes (serius serve / chat)
+
+- **Always kill test servers when done**: a background `serius serve` survives the whole session and blocks ports for later runs. After benchmarks: `taskkill //IM serius.exe //F` (also required before linking — LNK1104).
+- Before starting a server, check the port is free (`netstat -ano | grep :PORT`) — `serve` now fails fast on busy ports, but an older binary may not.
+- Prefer a unique high port per experiment (e.g. 83xx) to avoid collisions with leftover servers.
+
 ## Common build issues
 
 - **MSVC**: Runtime is MD/MDd (set in root CMakeLists). Link errors → check that new libs are in `target_link_libraries(serius_core PUBLIC ...)`.
