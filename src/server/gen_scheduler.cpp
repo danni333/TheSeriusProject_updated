@@ -14,11 +14,11 @@
 
 #include "gen_scheduler.h"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
-
-#include <spdlog/spdlog.h>
 
 #include "../common/serius_check.h"
 #include "server_internal.h"
@@ -27,8 +27,12 @@ namespace serius::server {
 
 LlamaGenScheduler::LlamaGenScheduler(model::LLaMAModel &model, BPETokenizer &tokenizer, size_t max_batch,
                                      size_t max_waiting, InferenceMetrics *metrics, uint64_t default_timeout_ms)
-    : model_(model), tokenizer_(tokenizer), max_batch_(max_batch == 0 ? 1 : max_batch),
-      max_waiting_(max_waiting), metrics_(metrics), default_timeout_ms_(default_timeout_ms)
+    : model_(model),
+      tokenizer_(tokenizer),
+      max_batch_(max_batch == 0 ? 1 : max_batch),
+      max_waiting_(max_waiting),
+      metrics_(metrics),
+      default_timeout_ms_(default_timeout_ms)
 {
     // CUDA decode graphs embed one KVCache's pointers and the graph context
     // is process-global: with N slots interleaving decodes, every admit
@@ -109,13 +113,16 @@ std::shared_ptr<GenSlot> LlamaGenScheduler::submit(const std::string &prompt, co
     s->pub->prompt_ids = ids;
 
     if (params.stream) {
-        s->fmt = std::make_unique<ChatSseFormatter>(
-            params.req_id.empty() ? "chatcmpl-batch" : params.req_id, params.model_name, params.stop,
-            params.include_usage, params.top_logprobs >= 0);
+        s->fmt = std::make_unique<ChatSseFormatter>(params.req_id.empty() ? "chatcmpl-batch" : params.req_id,
+                                                    params.model_name, params.stop, params.include_usage,
+                                                    params.top_logprobs >= 0);
         push_chunk(*s, s->fmt->intro());
     }
     s->sampler = infer::Sampler(params.temperature, params.top_k, params.top_p, params.seed);
     s->penalties_on = params.frequency_penalty != 0.0f || params.presence_penalty != 0.0f;
+    if (params.json_schema.is_object()) {
+        s->grammar = infer::JsonSchemaDecoder::create(params.json_schema, tokenizer_);
+    }
 
     set_slot_waiting(*s, true);
     waiting_.push_back(s);
@@ -184,7 +191,8 @@ void LlamaGenScheduler::run()
             }
             decode_step();
         }
-    } catch (const std::exception &) {
+    }
+    catch (const std::exception &) {
         // Catastrophic model failure: drain everything so handlers unblock.
         std::vector<std::shared_ptr<Slot>> rest;
         {
@@ -219,8 +227,7 @@ void LlamaGenScheduler::admit_one(std::shared_ptr<Slot> s)
     const size_t vocab = model_.config().vocab_size;
     slot.tok_counts.assign(vocab, 0.0f);
     for (const TokenId id : slot.pub->prompt_ids)
-        if (id >= 0 && static_cast<size_t>(id) < vocab)
-            slot.tok_counts[static_cast<size_t>(id)] += 1.0f;
+        if (id >= 0 && static_cast<size_t>(id) < vocab) slot.tok_counts[static_cast<size_t>(id)] += 1.0f;
 
     // Prefix reuse: take the best-matching cached KV (single-use move —
     // the entry is consumed and re-stored extended at finish_slot).
@@ -249,9 +256,9 @@ void LlamaGenScheduler::admit_one(std::shared_ptr<Slot> s)
 
     core::Tensor logits;
     try {
-        logits = prefill_llama(model_, slot.pub->prompt_ids, *slot.cache,
-                               kv_ids.empty() ? nullptr : &kv_ids);
-    } catch (...) {
+        logits = prefill_llama(model_, slot.pub->prompt_ids, *slot.cache, kv_ids.empty() ? nullptr : &kv_ids);
+    }
+    catch (...) {
         finish_slot(slot, "error");
         return;
     }
@@ -259,7 +266,7 @@ void LlamaGenScheduler::admit_one(std::shared_ptr<Slot> s)
 
     const std::vector<float> *counts = slot.penalties_on ? &slot.tok_counts : nullptr;
     slot.pending_id =
-        sample_next_token(slot.sampler, logits, counts, p.frequency_penalty, p.presence_penalty);
+        sample_next_token(slot.sampler, logits, counts, p.frequency_penalty, p.presence_penalty, slot.grammar.get());
     slot.pending_logits = std::move(logits);
     slot.active = true;
     if (std::getenv("SERIUS_SCHED_DEBUG")) {
@@ -268,11 +275,13 @@ void LlamaGenScheduler::admit_one(std::shared_ptr<Slot> s)
         float mx = -1e30f, mn = 1e30f;
         if (d) {
             const size_t n = slot.pending_logits.size();
-            for (size_t i = 0; i < n; ++i) { mx = std::max(mx, d[i]); mn = std::min(mn, d[i]); }
+            for (size_t i = 0; i < n; ++i) {
+                mx = std::max(mx, d[i]);
+                mn = std::min(mn, d[i]);
+            }
         }
         spdlog::warn("[sched] admit id={} pending={} vocab={} shape=[{}] logits[{:.3f},{:.3f}] gpu={}",
-                     slot.pub->prompt_ids.size(), slot.pending_id, slot.vocab_size,
-                     sh.empty() ? 0 : sh.back(), mn, mx,
+                     slot.pub->prompt_ids.size(), slot.pending_id, slot.vocab_size, sh.empty() ? 0 : sh.back(), mn, mx,
                      slot.pending_logits.raw_data_gpu() != nullptr);
     }
 
@@ -322,7 +331,8 @@ void LlamaGenScheduler::decode_step()
         std::vector<core::Tensor> logits_batch;
         try {
             logits_batch = infer::llama_decode_batch(model_, tokens, poses, caches);
-        } catch (...) {
+        }
+        catch (...) {
             for (auto &s : feed) finish_slot(*s, "error");
             logits_batch.clear();
         }
@@ -334,8 +344,8 @@ void LlamaGenScheduler::decode_step()
                 s->seq_ids.push_back(static_cast<TokenId>(tokens[i]));
                 const auto &p = s->pub->params;
                 const std::vector<float> *counts = s->penalties_on ? &s->tok_counts : nullptr;
-                s->pending_id = sample_next_token(s->sampler, logits_batch[i], counts,
-                                                  p.frequency_penalty, p.presence_penalty);
+                s->pending_id = sample_next_token(s->sampler, logits_batch[i], counts, p.frequency_penalty,
+                                                  p.presence_penalty, s->grammar.get());
                 s->pending_logits = std::move(logits_batch[i]);
             }
         }
@@ -345,9 +355,7 @@ void LlamaGenScheduler::decode_step()
     {
         std::lock_guard<std::mutex> lk(mu_);
         active_.erase(std::remove_if(active_.begin(), active_.end(),
-                                     [](const std::shared_ptr<Slot> &s) {
-                                         return s->pub->done || !s->active;
-                                     }),
+                                     [](const std::shared_ptr<Slot> &s) { return s->pub->done || !s->active; }),
                       active_.end());
     }
 }
@@ -366,14 +374,16 @@ void LlamaGenScheduler::accept_token(Slot &s)
     }
     s.text += tok_str;
     ++s.accepted;
+    if (s.grammar) {
+        s.grammar->accept_text(tok_str);
+    }
     if (metrics_) metrics_->on_token_generated(0.0f);
 
     // Logprob entry computed on the logits that produced this token.
     const TokenLogprob *lp = nullptr;
     TokenLogprob entry;
     if (p.top_logprobs >= 0) {
-        entry = make_logprob_entry(s.pending_logits, id, p.top_logprobs, s.sampler.temperature(),
-                                   tokenizer_);
+        entry = make_logprob_entry(s.pending_logits, id, p.top_logprobs, s.sampler.temperature(), tokenizer_);
         lp = &entry;
         if (!s.fmt) s.logprobs.push_back(entry);
     }
@@ -405,8 +415,7 @@ void LlamaGenScheduler::accept_token(Slot &s)
         return;
     }
 
-    if (id >= 0 && static_cast<size_t>(id) < s.tok_counts.size())
-        s.tok_counts[static_cast<size_t>(id)] += 1.0f;
+    if (id >= 0 && static_cast<size_t>(id) < s.tok_counts.size()) s.tok_counts[static_cast<size_t>(id)] += 1.0f;
     s.to_feed = id;
     s.pending_id = -1;
 }

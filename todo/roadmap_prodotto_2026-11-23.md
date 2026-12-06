@@ -409,6 +409,28 @@ decode) anche se il batching GPU arriva dopo.
   - Corollario: `--max-batch>1` ora ha un vantaggio in più (slot attivi
     con prompt simili). Residuo: prefix cache nel path non-scheduler
     (`generate_llama` ha già `kv_ids` ma nessun store cross-request).
+- **Fatto (2026-12-06, Devin) — WS-A.2 partial-offload continuation**:
+  `llama_forward_partial_continue_last` in `llama_inference.cpp`:
+  chunked GPU-prefix (`llama_forward_cuda_prefix_batched` via
+  `llama_forward_cuda_impl` con `pos_begin` da `current_len`, layer
+  range [0,ngpu)) + CPU suffix batched con `pos_offset=pos_begin`
+  (`llama_attention_layer_cpu`/`compute_head_attention` supportavano
+  già npos=pos_offset+qi+1 su KV esistente — nessun kernel nuovo).
+  Check pesi suffix estratto in `partial_suffix_batched_ready`.
+  Dispatcher `llama_forward_prefill_continue_last` ora copre anche
+  partial offload. Verifica E2E (3B Q8_0, --gpu-layers 8, storico
+  condiviso): prefix reuse 307 tok, suffisso ~43 tok prefiltato
+  batchato (r2 32s vs r1 56s — se fosse andato per-token sarebbero
+  serviti ~56s di suffix), output corretti. `ctest` 46/46.
+- **Fatto (2026-12-06, Devin) — CPU continuation prefill**:
+  `llama_forward_cpu_continue_last` in `llama_inference.cpp` — modelli
+  CPU puri ora hanno suffisso batched con `pos_offset=pos_begin`
+  (stessa semantica attention-su-KV del chunked CUDA; guardie: KV
+  fresco, pipeline parallel, layer count incoerente → fallback
+  per-token). Partial offload escluso di proposito (KV GPU non
+  leggibile da CPU). Verifica E2E SmolLM2-135M `--gpu cpu
+  --max-batch 2`: `[sched] prefix reuse: 43 tokens`, output
+  corretti. `ctest -R "LLaMAInference|Server|Scheduler|E2E"` 50/50.
 
 ### 4. Partial offload performance — IN LAVORAZIONE (era: feature shipped rotta)
 - **2026-11-29 — modelli >VRAM (Q8_0) debuggati end-to-end**:
@@ -486,8 +508,8 @@ decode) anche se il batching GPU arriva dopo.
   l'engagement. A 16 layer la stima VRAM (~6.4GiB) supera i 5GiB liberi
   — funzionante ma sul bordo; `--gpu-layers auto` (plan_partial)
   preferibile.
-- Resta da fare: prefill batched prefisso (WS-A.2), misura modelli
-  >VRAM con grafico.
+- Resta da fare: misura modelli >VRAM con grafico (WS-A.2 prefill
+  batched prefisso FATTO 2026-12-06, vedi sezione 3).
 - **2026-12-06 — misure >VRAM auto-offload (RTX 3060 6GB, 24GB RAM,
   `--gpu-layers auto`)**: Qwen2.5-7B Q8_0 (8GB) → **7/28 layer GPU**
   (auto-fit più conservativo del manuale 16 di nov: KV+graph scratch
@@ -503,6 +525,37 @@ decode) anche se il batching GPU arriva dopo.
   fisica è il motivo per cui il processo agente muore per primo.
   Residuo: identificare il buffer transitorio da ~30GB nel loader
   (candidati: staging tensors→packed, lm_head transpose, KV init).
+  **RISOLTO (2026-12-06, Devin)**: il picco NON è nel loader GGUF ma
+  nella costruzione del modello — `gguf_candidate` in `llama_loader.cpp`
+  era popolato solo dentro i blocchi fallback tokenizer/config: con
+  `tokenizer.json`+`config.json` presenti accanto al `.gguf`,
+  `defer_dense_params=false` → ~4 B/param di proiezioni FP32 dense
+  allocateggiate (~30GB su 7B) e rilasciate solo da
+  `release_if_quant` a fine load. Fix: ricerca `.gguf` ora
+  incondizionata. `SERIUS_MEMPROF=1` ora traccia anche picco per-tensore
+  in `load_all_tensors` (`[memprof-peak]`) e stage in hf_llama_loader +
+  KV init.
+  **Follow-up (2026-12-06, Devin) — 4 ottimizzazioni implementate**:
+  1. `load_all_tensors`: `values` FP32 lazy — in packed-only il dequant
+     dei quantized 2D con `will_pack` è saltato del tutto (niente
+     ~4 B/param transient né passata CPU); il tensor denso copia solo
+     quando serve (embd/output/requant-dtypes).
+  2. `lm_head_t` (~vocab×hidden FP32, ~2.2GB su Qwen2.5-7B) liberato
+     dopo aver ottenuto `lm_head_q`: seq_len==1 usa il packed head,
+     seq_len>1 ricade sul matmul di `lm_head` (resta denso),
+     `logit_lens_head` ricostruisce la trasposta on-demand.
+  3. KV cache: k/v FP32 non più allocati di default — solo se
+     `SERIUS_KV_FP32=1` (stesso env che forza il path non-fp16);
+     `update_kv_cache`/`ensure_kv_capacity` saltano le scritture FP32.
+     Risparmio ~0.5-1GB su 7B; la stima `kv_cache_bytes` si adatta.
+  4. `q_w/k_w/v_w/gate_w/up_w` packed bytes svuotati dopo
+     `fuse_rows`/`fuse_rows2` riuscita (con check dimensioni): ~4GB
+     su 7B. `release_if_quant`/`missing_weight` ora considerano il
+     peso fused come coverage; il fallback `proj_dense` resta sicuro
+     perché gli unfused vengono tenuti quando la fusion fallisce.
+  Build + test_kv_cache_logic/test_llama_model/test_quant/
+  test_prefix_cache/test_interpret verdi. Da rimisurare con
+  `SERIUS_MEMPROF=1` sul 7B GGUF.
 - **2026-11-24 (Devin)**: prefisso packed-quant upgrade —
   `offload_llama_model_partial` ora carica i `QuantWeight` fused
   (Q4_0/Q4_1/Q8_0/Q4_K- aligned) dei layer GPU + **lm_head packed**,

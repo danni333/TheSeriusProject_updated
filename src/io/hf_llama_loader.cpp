@@ -489,6 +489,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         std::cerr << "[Loader] GGUF: no tensors loaded from " << gguf_path << "\n";
         return false;
     }
+    memprof("gguf-tensors-loaded");
 
     const model::LLamaConfig &cfg = model->config();
     const auto &topo = model->topology();
@@ -623,6 +624,8 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         require_tensor(pfx + "ffn_down.weight", block->down_proj->data.data(), hidden, inter_size, true);
     }
 
+    memprof("post-layer-copies");
+
     // Final norm and lm_head
     if (model->norm_weight() != nullptr) {
         require_tensor("output_norm.weight", model->norm_weight()->data.data(), 1, hidden, false);
@@ -635,6 +638,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             missing_required.emplace_back("output.weight/token_embd.weight");
         }
         build_lm_head_t(model);
+        memprof("post-lm-head-t");
     }
 
     if (!missing_required.empty()) {
@@ -828,7 +832,27 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             std::cerr << "[Loader] fused: qkv=" << block->qkv_w.valid() << " gate_up=" << block->gate_up_w.valid()
                       << " o=" << block->o_w.valid() << " down=" << block->down_w.valid() << "\n";
         }
+        // The fused weights cover q/k/v and gate/up on every decode and
+        // prefill path; once fusion succeeded with the expected shapes the
+        // unfused packed copies are dead weight (~1 B/param each — several
+        // GB on 7B+ models). Shapes are checked because the per-projection
+        // fallback in llama_inference still reads the unfused weights when
+        // a fused weight is missing or mis-shaped.
+        const bool qkv_fused = block->qkv_w.valid() && block->qkv_w.in == hidden &&
+            block->qkv_w.out == hidden + 2 * kv_dim;
+        const bool gu_fused = block->gate_up_w.valid() && block->gate_up_w.in == hidden &&
+            block->gate_up_w.out == 2 * inter_size;
+        if (qkv_fused) {
+            std::vector<uint8_t>().swap(block->q_w.bytes);
+            std::vector<uint8_t>().swap(block->k_w.bytes);
+            std::vector<uint8_t>().swap(block->v_w.bytes);
+        }
+        if (gu_fused) {
+            std::vector<uint8_t>().swap(block->gate_w.bytes);
+            std::vector<uint8_t>().swap(block->up_w.bytes);
+        }
     }
+    memprof("post-quant-fusion");
     if (model->lm_head() != nullptr) {
         quant::QuantWeight lq = take_quant("output.weight", false, hidden, vocab_size);
         if (!lq.valid()) {
@@ -843,6 +867,12 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         }
         if (lq.valid()) {
             model->lm_head_q() = std::move(lq);
+            // lm_head_t's remaining consumers are covered: seq_len==1
+            // logits use the packed head, seq_len>1 falls back to the
+            // lm_head param matmul, and logit_lens_head rebuilds the
+            // transpose on demand. Drop the vocab×hidden FP32 copy
+            // (~2 GB on 7B+ models).
+            model->lm_head_t() = core::Tensor();
         }
     }
 
@@ -864,12 +894,18 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
                     ++released;
                 }
             };
-            release_if_quant(block->q_proj.get(), block->q_w);
-            release_if_quant(block->k_proj.get(), block->k_w);
-            release_if_quant(block->v_proj.get(), block->v_w);
+            // Unfused q/k/v and gate/up bytes were released after fusion —
+            // the fused weight is the effective packed copy for those
+            // projections (it is only absent when fusion failed, in which
+            // case the unfused bytes were kept).
+            auto eff_w = [](const quant::QuantWeight &fused, const quant::QuantWeight &unfused)
+                -> const quant::QuantWeight & { return fused.valid() ? fused : unfused; };
+            release_if_quant(block->q_proj.get(), eff_w(block->qkv_w, block->q_w));
+            release_if_quant(block->k_proj.get(), eff_w(block->qkv_w, block->k_w));
+            release_if_quant(block->v_proj.get(), eff_w(block->qkv_w, block->v_w));
             release_if_quant(block->o_proj.get(), block->o_w);
-            release_if_quant(block->gate_proj.get(), block->gate_w);
-            release_if_quant(block->up_proj.get(), block->up_w);
+            release_if_quant(block->gate_proj.get(), eff_w(block->gate_up_w, block->gate_w));
+            release_if_quant(block->up_proj.get(), eff_w(block->gate_up_w, block->up_w));
             release_if_quant(block->down_proj.get(), block->down_w);
         }
         std::cerr << "[Loader] packed-only: released " << released
@@ -879,16 +915,24 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         // model would silently run on missing weights.
         for (auto &blk_ptr : model->layers()) {
             model::LLaMABlock *block = blk_ptr.get();
-            auto missing_weight = [&](core::autograd::Node *param, const quant::QuantWeight &qw) {
-                return param != nullptr && param->data.size() == 0 && !qw.valid();
+            // A projection counts as covered when its param has dense data
+            // OR a usable packed weight exists — fused for q/k/v and
+            // gate/up (the unfused bytes may have been released), unfused
+            // for o/down.
+            const bool qkv_cov = block->qkv_w.valid() ||
+                (block->q_w.valid() && block->k_w.valid() && block->v_w.valid());
+            const bool gu_cov = block->gate_up_w.valid() ||
+                (block->gate_w.valid() && block->up_w.valid());
+            auto missing_weight = [&](core::autograd::Node *param, bool covered) {
+                return param != nullptr && param->data.size() == 0 && !covered;
             };
-            if (missing_weight(block->q_proj.get(), block->q_w) ||
-                missing_weight(block->k_proj.get(), block->k_w) ||
-                missing_weight(block->v_proj.get(), block->v_w) ||
-                missing_weight(block->o_proj.get(), block->o_w) ||
-                missing_weight(block->gate_proj.get(), block->gate_w) ||
-                missing_weight(block->up_proj.get(), block->up_w) ||
-                missing_weight(block->down_proj.get(), block->down_w)) {
+            if (missing_weight(block->q_proj.get(), qkv_cov) ||
+                missing_weight(block->k_proj.get(), qkv_cov) ||
+                missing_weight(block->v_proj.get(), qkv_cov) ||
+                missing_weight(block->o_proj.get(), block->o_w.valid()) ||
+                missing_weight(block->gate_proj.get(), gu_cov) ||
+                missing_weight(block->up_proj.get(), gu_cov) ||
+                missing_weight(block->down_proj.get(), block->down_w.valid())) {
                 std::cerr << "[Loader] packed-only: a projection has neither FP32 nor packed weights - "
                              "refusing to load "
                           << gguf_path << "\n";
@@ -896,6 +940,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             }
         }
     }
+    memprof("post-packed-release");
 
     std::cout << "[Loader] GGUF: loaded " << tensors.size() << " dequantised tensors from " << gguf_path << "\n";
     return true;

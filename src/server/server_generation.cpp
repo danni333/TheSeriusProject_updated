@@ -8,13 +8,11 @@
 #include <deque>
 #include <queue>
 #include <random>
-
-#include "server_internal.h"
-
 #include <unordered_set>
 
 #include "../autograd/engine.h"
 #include "../transformer/model.h"
+#include "server_internal.h"
 
 namespace serius {
 namespace server {
@@ -291,21 +289,26 @@ void apply_openai_penalties(core::Tensor &logits, const std::vector<float> &coun
     }
 }
 
-/// Sample the next token honoring penalties: when any penalty is active the
-/// logits must come to the host anyway (GPU candidate sampling only sees raw
-/// logits), so penalties are applied on CPU before sampler.sample().
+/// Sample the next token honoring penalties and grammar constraints: when
+/// a JsonSchemaDecoder is active its mask is applied first (forcing CPU
+/// logits — GPU candidate sampling cannot see the mask), then OpenAI
+/// penalties are applied in place before sampler.sample().
 int sample_next_token(const infer::Sampler &sampler, core::Tensor &logits, const std::vector<float> *counts,
-                      float frequency_penalty, float presence_penalty)
+                      float frequency_penalty, float presence_penalty, infer::JsonSchemaDecoder *grammar)
 {
+    const bool grammar_on = grammar != nullptr && grammar->active();
+    if (grammar_on) {
+        grammar->mask_logits(logits);
+    }
     if (counts != nullptr) {
         apply_openai_penalties(logits, *counts, frequency_penalty, presence_penalty);
         return sampler.sample(logits);
     }
     int id = 0;
-    if (!infer::sample_gpu_candidates(logits, 0, sampler, id)) {
-        id = sampler.sample(logits);
+    if (!grammar_on && infer::sample_gpu_candidates(logits, 0, sampler, id)) {
+        return id;
     }
-    return id;
+    return sampler.sample(logits);
 }
 
 /// Logprob of `chosen` under the temperature-scaled softmax of the last
@@ -358,8 +361,7 @@ TokenLogprob make_logprob_entry(const core::Tensor &logits, int chosen, int top_
             const float v = row[i] * inv_t;
             if (static_cast<int>(heap.size()) < top_k) {
                 heap.emplace(v, static_cast<int>(i));
-            }
-            else if (v > heap.top().first) {
+            } else if (v > heap.top().first) {
                 heap.pop();
                 heap.emplace(v, static_cast<int>(i));
             }
@@ -425,6 +427,7 @@ bool parse_response_format(const nlohmann::json &body, ResponseFormat &out, std:
     if (type == "json_object") {
         out.kind = ResponseFormat::Kind::JsonObject;
         out.hint = "Respond with a valid JSON object only. No markdown fences, no explanations.";
+        out.schema = {{"type", "object"}};
         return true;
     }
     if (type == "json_schema") {
@@ -436,6 +439,13 @@ bool parse_response_format(const nlohmann::json &body, ResponseFormat &out, std:
         out.kind = ResponseFormat::Kind::JsonSchema;
         out.hint = "Respond with a JSON value conforming to this JSON Schema: " + js->dump() +
                    ". Output only the JSON — no markdown fences, no explanations.";
+        // OpenAI shape: {"name": ..., "schema": {...}, "strict": ...}.
+        // Accept a bare schema object too (lenient).
+        if (const auto s = js->find("schema"); s != js->end() && s->is_object()) {
+            out.schema = *s;
+        } else if (!js->contains("name") && !js->contains("strict")) {
+            out.schema = *js;
+        }
         return true;
     }
     err = "unsupported response_format type: " + type;
@@ -610,8 +620,7 @@ std::string build_chat_prompt(const nlohmann::json &body, bool chatml)
         // the caller did not supply a system message.
         bool has_system = false;
         for (const auto &msg : messages) {
-            if (msg.is_object() && json_str_or(msg, "role", "") == "system" &&
-                !message_text(msg).empty()) {
+            if (msg.is_object() && json_str_or(msg, "role", "") == "system" && !message_text(msg).empty()) {
                 has_system = true;
                 break;
             }
@@ -663,10 +672,14 @@ std::string build_chat_prompt(const nlohmann::json &body, bool chatml)
 GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const std::string &prompt,
                                 size_t max_new_tokens, const infer::Sampler &sampler, infer::KVCache &cache,
                                 InferenceMetrics *metrics, std::vector<TokenId> *kv_ids, bool prepend_bos,
-                                const std::vector<std::string> &stop, float frequency_penalty,
-                                float presence_penalty, int top_logprobs)
+                                const std::vector<std::string> &stop, float frequency_penalty, float presence_penalty,
+                                int top_logprobs, const nlohmann::json *json_schema)
 {
     GenerationResult res;
+    std::unique_ptr<infer::JsonSchemaDecoder> grammar;
+    if (json_schema != nullptr && json_schema->is_object()) {
+        grammar = infer::JsonSchemaDecoder::create(*json_schema, tokenizer);
+    }
     std::vector<TokenId> ids = tokenizer.encode(prompt);
     // ChatML prompts already start with <|im_start|>: prepending BOS shifts
     // the whole transcript and instruct models answer with an immediate EOS.
@@ -690,8 +703,9 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
     }
     const std::vector<float> *counts_ptr = penalties_on ? &tok_counts : nullptr;
     const bool want_logprobs = top_logprobs >= 0;
+    infer::JsonSchemaDecoder *grammar_ptr = grammar.get();
 
-    int next_id = sample_next_token(sampler, logits, counts_ptr, frequency_penalty, presence_penalty);
+    int next_id = sample_next_token(sampler, logits, counts_ptr, frequency_penalty, presence_penalty, grammar_ptr);
     // Logits that produced next_id, kept for the logprob entry once the
     // token is accepted into the output (stop tokens get no entry).
     core::Tensor cur_logits = std::move(logits);
@@ -708,6 +722,9 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
         }
         res.text += tok_str;
         ++res.completion_tokens;
+        if (grammar_ptr) {
+            grammar_ptr->accept_text(tok_str);
+        }
         if (want_logprobs) {
             res.logprobs.push_back(
                 make_logprob_entry(cur_logits, next_id, top_logprobs, sampler.temperature(), tokenizer));
@@ -739,7 +756,7 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
             tok_counts[static_cast<size_t>(next_id)] += 1.0f;
         }
         core::Tensor next_logits = infer::llama_forward_single_token(model, next_id, pos, &cache);
-        next_id = sample_next_token(sampler, next_logits, counts_ptr, frequency_penalty, presence_penalty);
+        next_id = sample_next_token(sampler, next_logits, counts_ptr, frequency_penalty, presence_penalty, grammar_ptr);
         cur_logits = std::move(next_logits);
     }
     if (!stopped) {
@@ -762,8 +779,7 @@ ChatSseFormatter::ChatSseFormatter(std::string req_id, std::string model_name, s
       want_logprobs_(want_logprobs)
 {
     created_ = static_cast<int64_t>(
-        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
-            .count());
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     for (const auto &s : stop_) {
         holdback_ = std::max(holdback_, s.size());
     }
@@ -771,12 +787,11 @@ ChatSseFormatter::ChatSseFormatter(std::string req_id, std::string model_name, s
 
 std::string ChatSseFormatter::intro() const
 {
-    nlohmann::json j = {
-        {"id", req_id_},
-        {"object", "chat.completion.chunk"},
-        {"created", created_},
-        {"model", model_name_},
-        {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}};
+    nlohmann::json j = {{"id", req_id_},
+                        {"object", "chat.completion.chunk"},
+                        {"created", created_},
+                        {"model", model_name_},
+                        {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}};
     return "data: " + j.dump() + "\n\n";
 }
 
@@ -798,12 +813,11 @@ std::string ChatSseFormatter::delta_chunk(const std::string &text)
             choice["logprobs"] = {{"content", std::move(arr)}};
         }
     }
-    nlohmann::json chunk = {
-        {"id", req_id_},
-        {"object", "chat.completion.chunk"},
-        {"created", created_},
-        {"model", model_name_},
-        {"choices", {choice}}};
+    nlohmann::json chunk = {{"id", req_id_},
+                            {"object", "chat.completion.chunk"},
+                            {"created", created_},
+                            {"model", model_name_},
+                            {"choices", {choice}}};
     return "data: " + chunk.dump() + "\n\n";
 }
 
@@ -856,16 +870,15 @@ std::string ChatSseFormatter::finish(const char *finish_reason, size_t prompt_to
     out += "data: " + stop_chunk.dump() + "\n\n";
 
     if (include_usage_) {
-        nlohmann::json usage_chunk = {
-            {"id", req_id_},
-            {"object", "chat.completion.chunk"},
-            {"created", created_},
-            {"model", model_name_},
-            {"choices", nlohmann::json::array()},
-            {"usage",
-             {{"prompt_tokens", prompt_tokens},
-              {"completion_tokens", completion_tokens_},
-              {"total_tokens", prompt_tokens + completion_tokens_}}}};
+        nlohmann::json usage_chunk = {{"id", req_id_},
+                                      {"object", "chat.completion.chunk"},
+                                      {"created", created_},
+                                      {"model", model_name_},
+                                      {"choices", nlohmann::json::array()},
+                                      {"usage",
+                                       {{"prompt_tokens", prompt_tokens},
+                                        {"completion_tokens", completion_tokens_},
+                                        {"total_tokens", prompt_tokens + completion_tokens_}}}};
         out += "data: " + usage_chunk.dump() + "\n\n";
     }
     out += "data: [DONE]\n\n";
@@ -877,8 +890,14 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
                   const std::string &req_id, const std::string &model_name, httplib::DataSink &sink,
                   InferenceMetrics *metrics, std::vector<TokenId> *kv_ids, bool prepend_bos,
                   const std::vector<std::string> &stop, bool include_usage, float frequency_penalty,
-                  float presence_penalty, int top_logprobs)
+                  float presence_penalty, int top_logprobs, const nlohmann::json *json_schema)
 {
+    std::unique_ptr<infer::JsonSchemaDecoder> grammar;
+    if (json_schema != nullptr && json_schema->is_object()) {
+        grammar = infer::JsonSchemaDecoder::create(*json_schema, tokenizer);
+    }
+    infer::JsonSchemaDecoder *grammar_ptr = grammar.get();
+
     std::vector<TokenId> ids = tokenizer.encode(prompt);
     if (prepend_bos && (ids.empty() || ids[0] != tokenizer.bos_id())) {
         ids.insert(ids.begin(), tokenizer.bos_id());
@@ -907,7 +926,7 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
         sink.write(intro_str.data(), intro_str.size());
     }
 
-    int next_id = sample_next_token(sampler, logits, counts_ptr, frequency_penalty, presence_penalty);
+    int next_id = sample_next_token(sampler, logits, counts_ptr, frequency_penalty, presence_penalty, grammar_ptr);
     core::Tensor cur_logits = std::move(logits);
 
     bool stopped = false;
@@ -920,6 +939,9 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
         if (is_stop_token(tokenizer, next_id, tok_str)) {
             stopped = true;
             break;
+        }
+        if (grammar_ptr) {
+            grammar_ptr->accept_text(tok_str);
         }
         if (metrics) {
             metrics->on_token_generated(0.0f);
@@ -950,7 +972,7 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
             tok_counts[static_cast<size_t>(next_id)] += 1.0f;
         }
         core::Tensor next_logits = infer::llama_forward_single_token(model, next_id, pos, &cache);
-        next_id = sample_next_token(sampler, next_logits, counts_ptr, frequency_penalty, presence_penalty);
+        next_id = sample_next_token(sampler, next_logits, counts_ptr, frequency_penalty, presence_penalty, grammar_ptr);
         cur_logits = std::move(next_logits);
     }
 

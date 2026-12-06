@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "../infer/json_grammar.h"
 #include "../infer/llama_inference.h"
 #include "../infer/sampler.h"
 #include "../tokenizer/bpe.h"
@@ -55,6 +56,8 @@ struct GenParams
     uint64_t timeout_ms = 0;
     std::string req_id;
     std::string model_name;
+    /// Optional JSON Schema for grammar-constrained decoding (null = off).
+    nlohmann::json json_schema = nullptr;
 };
 
 /// Per-request generation state shared between scheduler and consumer.
@@ -84,9 +87,8 @@ struct GenSlot
 class LlamaGenScheduler
 {
    public:
-    LlamaGenScheduler(model::LLaMAModel &model, BPETokenizer &tokenizer, size_t max_batch,
-                      size_t max_waiting = 64, InferenceMetrics *metrics = nullptr,
-                      uint64_t default_timeout_ms = 0);
+    LlamaGenScheduler(model::LLaMAModel &model, BPETokenizer &tokenizer, size_t max_batch, size_t max_waiting = 64,
+                      InferenceMetrics *metrics = nullptr, uint64_t default_timeout_ms = 0);
     ~LlamaGenScheduler();
 
     LlamaGenScheduler(const LlamaGenScheduler &) = delete;
@@ -113,19 +115,20 @@ class LlamaGenScheduler
         std::vector<float> tok_counts;  // penalty counts (prompt+generated)
         bool penalties_on = false;
         size_t vocab_size = 0;
-        size_t pos = 0;          // next KV position to write
+        size_t pos = 0;  // next KV position to write
         size_t prompt_len = 0;
-        size_t accepted = 0;     // generated tokens accepted so far
-        int pending_id = -1;     // sampled token awaiting acceptance
+        size_t accepted = 0;          // generated tokens accepted so far
+        int pending_id = -1;          // sampled token awaiting acceptance
         core::Tensor pending_logits;  // logits that produced pending_id
-        int to_feed = -1;        // accepted token to feed this iteration
+        int to_feed = -1;             // accepted token to feed this iteration
         /// Token ids whose KV is currently in `cache` (prompt + fed
         /// generated tokens). Invariant: size == layers[0].current_len.
         std::vector<TokenId> seq_ids;
-        bool active = false;     // past prefill, in decode rotation
-        std::unique_ptr<ChatSseFormatter> fmt;  // SSE formatting (stream slots)
-        std::vector<TokenLogprob> logprobs;     // non-stream logprob entries
-        std::string text;        // accumulated output text
+        bool active = false;                                // past prefill, in decode rotation
+        std::unique_ptr<ChatSseFormatter> fmt;              // SSE formatting (stream slots)
+        std::vector<TokenLogprob> logprobs;                 // non-stream logprob entries
+        std::unique_ptr<infer::JsonSchemaDecoder> grammar;  // json_schema constraint
+        std::string text;                                   // accumulated output text
         bool stopped = false;
         std::string finish_reason;
         bool has_deadline = false;
@@ -136,8 +139,8 @@ class LlamaGenScheduler
 
     void run();
     void admit_one(std::shared_ptr<Slot> s);  // prefill + enter decode rotation
-    void decode_step();               // one batched decode iteration
-    void accept_token(Slot &s);       // accept pending_id -> text/to_feed/done
+    void decode_step();                       // one batched decode iteration
+    void accept_token(Slot &s);               // accept pending_id -> text/to_feed/done
     void finish_slot(Slot &s, const std::string &reason);
     void push_chunk(Slot &s, const std::string &chunk);
     void set_slot_waiting(Slot &s, bool on);

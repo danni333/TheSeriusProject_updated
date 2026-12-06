@@ -6,6 +6,10 @@
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts\soak_nightly.ps1
 #         [-DurationSec 14400] [-Users 4] [-MaxTokens 64] [-Tag nightly]
+#         [-MaxBatch 1] [-MaxWaiting 64] [-SlotTimeoutMs 0]
+#         MaxBatch > 1 enables continuous batching on the server
+#         (`serius serve --max-batch N`) so the soak exercises
+#         LlamaGenScheduler under real concurrent load.
 # Logs:   stress_results\soak_server.log / soak_server.err.log
 #         stress_results\soak_build.log   (rebuild output, best effort)
 # Report: stress_results\soak_<Tag>.json
@@ -14,7 +18,10 @@ param(
     [int]$DurationSec = 14400,   # 4h default
     [int]$Users = 4,
     [int]$MaxTokens = 64,
-    [string]$Tag = 'nightly'
+    [string]$Tag = 'nightly',
+    [int]$MaxBatch = 1,          # >1: continuous batching soak
+    [int]$MaxWaiting = 64,
+    [int]$SlotTimeoutMs = 0
 )
 
 $ErrorActionPreference = 'Continue'
@@ -58,9 +65,15 @@ $serverLog  = 'stress_results\soak_server.log'
 $serverErr  = 'stress_results\soak_server.err.log'
 Remove-Item $serverLog, $serverErr -ErrorAction SilentlyContinue
 
+$serveArgs = @('serve', '--model', $model, '--port', "$port",
+               '--health-port', "$opsPort")
+if ($MaxBatch -gt 1) {
+    $serveArgs += @('--max-batch', "$MaxBatch",
+                    '--max-waiting', "$MaxWaiting",
+                    '--slot-timeout', "$SlotTimeoutMs")
+}
 $server = Start-Process -FilePath $serius `
-    -ArgumentList @('serve', '--model', $model, '--port', "$port",
-                    '--health-port', "$opsPort") `
+    -ArgumentList $serveArgs `
     -RedirectStandardOutput $serverLog `
     -RedirectStandardError  $serverErr `
     -PassThru -WindowStyle Hidden
@@ -82,7 +95,7 @@ if (-not $ready) {
     if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force }
     exit 1
 }
-Write-Output "[soak] model loaded - starting stress run (${durationSec}s, $Users users)"
+Write-Output "[soak] model loaded (max-batch=$MaxBatch) - starting stress run (${durationSec}s, $Users users)"
 
 # --- 4) Run the soak ------------------------------------------------------
 $outJson = "stress_results\soak_$Tag.json"

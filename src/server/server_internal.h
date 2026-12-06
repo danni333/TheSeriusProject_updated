@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "../infer/json_grammar.h"
 #include "../infer/llama_inference.h"
 #include "../infer/sampler.h"
 #include "../tokenizer/bpe.h"
@@ -80,24 +81,24 @@ bool is_stop_token(const BPETokenizer &tokenizer, int next_id, const std::string
 void apply_openai_penalties(core::Tensor &logits, const std::vector<float> &counts, float frequency_penalty,
                             float presence_penalty);
 int sample_next_token(const infer::Sampler &sampler, core::Tensor &logits, const std::vector<float> *counts,
-                      float frequency_penalty, float presence_penalty);
+                      float frequency_penalty, float presence_penalty, infer::JsonSchemaDecoder *grammar = nullptr);
 TokenLogprob make_logprob_entry(const core::Tensor &logits, int chosen, int top_k, float temperature,
                                 BPETokenizer &tokenizer);
 
 /// OpenAI `response_format` support. json_object/json_schema are enforced
-/// as a prompt hint + output validation with one retry (non-streaming);
-/// there is no grammar-constrained decoder, so json_schema compliance is
-/// best-effort, not guaranteed.
+/// by JsonSchemaDecoder grammar-constrained decoding when a schema is
+/// available (json_object -> {"type":"object"}), with the prompt hint +
+/// output validation + one retry kept as a safety net. Schemas outside
+/// the supported subset degrade to the permissive mask — never to a
+/// rejection of valid output.
 struct ResponseFormat
 {
-    enum class Kind
-    {
-        None,
-        JsonObject,
-        JsonSchema
-    };
+    enum class Kind { None, JsonObject, JsonSchema };
     Kind kind = Kind::None;
     std::string hint;
+    /// Compiled grammar input: {"type":"object"} for json_object, the
+    /// inner "schema" object for json_schema (null when absent/invalid).
+    nlohmann::json schema = nullptr;
 };
 
 /// Parse the `response_format` request field. Returns false and fills `err`
@@ -124,8 +125,8 @@ std::string json_retry_suffix(bool chatml);
 class ChatSseFormatter
 {
    public:
-    ChatSseFormatter(std::string req_id, std::string model_name, std::vector<std::string> stop,
-                     bool include_usage, bool want_logprobs);
+    ChatSseFormatter(std::string req_id, std::string model_name, std::vector<std::string> stop, bool include_usage,
+                     bool want_logprobs);
 
     /// The opening role-assistant chunk.
     std::string intro() const;
@@ -165,15 +166,15 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
                                 size_t max_new_tokens, const infer::Sampler &sampler, infer::KVCache &cache,
                                 InferenceMetrics *metrics, std::vector<TokenId> *kv_ids = nullptr,
                                 bool prepend_bos = true, const std::vector<std::string> &stop = {},
-                                float frequency_penalty = 0.0f, float presence_penalty = 0.0f,
-                                int top_logprobs = -1);
+                                float frequency_penalty = 0.0f, float presence_penalty = 0.0f, int top_logprobs = -1,
+                                const nlohmann::json *json_schema = nullptr);
 
 void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const std::string &prompt,
                   size_t max_new_tokens, const infer::Sampler &sampler, infer::KVCache &cache,
                   const std::string &req_id, const std::string &model_name, httplib::DataSink &sink,
                   InferenceMetrics *metrics, std::vector<TokenId> *kv_ids = nullptr, bool prepend_bos = true,
-                  const std::vector<std::string> &stop = {}, bool include_usage = false,
-                  float frequency_penalty = 0.0f, float presence_penalty = 0.0f, int top_logprobs = -1);
+                  const std::vector<std::string> &stop = {}, bool include_usage = false, float frequency_penalty = 0.0f,
+                  float presence_penalty = 0.0f, int top_logprobs = -1, const nlohmann::json *json_schema = nullptr);
 
 GenerationResult generate_transformer(const model::TransformerModel &model, BPETokenizer &tokenizer,
                                       const std::string &prompt, size_t max_new_tokens, const infer::Sampler &sampler,

@@ -11,6 +11,17 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include "activation_hook.h"
 
 #ifdef SERIUS_USE_CUDA
@@ -834,6 +845,24 @@ static float kv_dot_f32(const float *q, const uint16_t *p16, const float *p32, s
 /// preserving existing contents. Called on demand from update_kv_cache so
 /// prompts longer than the initial DEFAULT_MAX_SEQ_LEN capacity don't write
 /// out of bounds (previously a heap overflow that crashed the server).
+// FP32 KV store is only needed when SERIUS_KV_FP32 forces the non-fp16
+// attention path — the default decode reads k16/v16 exclusively, so the
+// duplicate FP32 k/v tensors (~0.5-1 GB on 7B+) are pure overhead.
+static bool kv_fp32_store_enabled()
+{
+    static const bool enabled = [] {
+#if defined(_MSC_VER)
+        char buf[8];
+        size_t len = 0;
+        return getenv_s(&len, buf, sizeof(buf), "SERIUS_KV_FP32") == 0 && len > 0;
+#else
+        const char *e = std::getenv("SERIUS_KV_FP32");
+        return e != nullptr && e[0] != '\0';
+#endif
+    }();
+    return enabled;
+}
+
 static void ensure_kv_capacity(KVCacheLayer *cache_layer, size_t needed, size_t local_kv_dim)
 {
     const size_t cap16 = cache_layer->k16.empty() ? 0 : cache_layer->k16.size() / local_kv_dim;
@@ -856,18 +885,18 @@ static void ensure_kv_capacity(KVCacheLayer *cache_layer, size_t needed, size_t 
     cache_layer->k16.swap(nk);
     cache_layer->v16.swap(nv);
 
-    Tensor new_k({new_cap, local_kv_dim});
-    Tensor new_v({new_cap, local_kv_dim});
+    // FP32 k/v only exist when SERIUS_KV_FP32 asked for them — grow them
+    // only in that case, never materialize them on demand.
     if (cache_layer->k.size() > 0) {
+        Tensor new_k({new_cap, local_kv_dim});
+        Tensor new_v({new_cap, local_kv_dim});
         const size_t old_k = std::min(cache_layer->k.size(), new_cap * local_kv_dim);
         std::memcpy(new_k.data(), cache_layer->k.data(), old_k * sizeof(float));
-    }
-    if (cache_layer->v.size() > 0) {
         const size_t old_v = std::min(cache_layer->v.size(), new_cap * local_kv_dim);
         std::memcpy(new_v.data(), cache_layer->v.data(), old_v * sizeof(float));
+        cache_layer->k = std::move(new_k);
+        cache_layer->v = std::move(new_v);
     }
-    cache_layer->k = std::move(new_k);
-    cache_layer->v = std::move(new_v);
 }
 
 static void update_kv_cache(KVCacheLayer *cache_layer, const Tensor &key_buf, const Tensor &value_buf, size_t seq_len)
@@ -878,15 +907,20 @@ static void update_kv_cache(KVCacheLayer *cache_layer, const Tensor &key_buf, co
     const size_t local_kv_dim = key_buf.shape()[1];
     const size_t start_pos = cache_layer->current_len;
     ensure_kv_capacity(cache_layer, start_pos + seq_len, local_kv_dim);
-    // FP16 store (halves attention read bandwidth); fp32 copy kept for the
-    // CUDA path and any non-fp16 consumer.
+    // FP16 store (halves attention read bandwidth); the FP32 copy only
+    // exists for the SERIUS_KV_FP32 path — skipped entirely otherwise.
+    const bool keep_fp32 = cache_layer->k.size() > 0;
     for (size_t i = 0; i < seq_len; ++i) {
         const float *kp = key_buf.data() + (i * local_kv_dim);
         const float *vp = value_buf.data() + (i * local_kv_dim);
         uint16_t *k16 = cache_layer->k16.data() + ((start_pos + i) * local_kv_dim);
         uint16_t *v16 = cache_layer->v16.data() + ((start_pos + i) * local_kv_dim);
-        std::memcpy(cache_layer->k.data() + ((start_pos + i) * local_kv_dim), kp, local_kv_dim * sizeof(float));
-        std::memcpy(cache_layer->v.data() + ((start_pos + i) * local_kv_dim), vp, local_kv_dim * sizeof(float));
+        if (keep_fp32) {
+            std::memcpy(cache_layer->k.data() + ((start_pos + i) * local_kv_dim), kp,
+                        local_kv_dim * sizeof(float));
+            std::memcpy(cache_layer->v.data() + ((start_pos + i) * local_kv_dim), vp,
+                        local_kv_dim * sizeof(float));
+        }
         size_t d = 0;
 #if defined(__AVX2__) || defined(_MSC_VER)
         for (; d + 8 <= local_kv_dim; d += 8) {
@@ -1063,18 +1097,44 @@ static void compute_head_attention(const HeadAttentionArgs &args)
     }
 }
 
+#if defined(_WIN32)
+static void memprof_infer(const char *tag)
+{
+    static const bool enabled = [] {
+        char buf[8];
+        size_t len = 0;
+        return getenv_s(&len, buf, sizeof(buf), "SERIUS_MEMPROF") == 0 && len > 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
+                             sizeof(pmc))) {
+        std::fprintf(stderr, "[memprof] %s: private=%.2f GiB ws=%.2f GiB\n", tag,
+                     pmc.PrivateUsage / 1073741824.0, pmc.WorkingSetSize / 1073741824.0);
+    }
+}
+#else
+static void memprof_infer(const char *) {}
+#endif
+
 static void initialize_kv_cache(KVCache *cache, const model::LLaMAModel &model, size_t local_kv_dim)
 {
     if (cache != nullptr && (cache->empty() || cache->layers.size() != model.layers().size())) {
         const size_t num_layers = model.layers().size();
         cache->layers.resize(num_layers);
+        const bool keep_fp32 = kv_fp32_store_enabled();
         for (size_t i = 0; i < num_layers; ++i) {
-            cache->layers[i].k = Tensor({DEFAULT_MAX_SEQ_LEN, local_kv_dim});
-            cache->layers[i].v = Tensor({DEFAULT_MAX_SEQ_LEN, local_kv_dim});
+            if (keep_fp32) {
+                cache->layers[i].k = Tensor({DEFAULT_MAX_SEQ_LEN, local_kv_dim});
+                cache->layers[i].v = Tensor({DEFAULT_MAX_SEQ_LEN, local_kv_dim});
+            }
             cache->layers[i].k16.assign(DEFAULT_MAX_SEQ_LEN * local_kv_dim, 0);
             cache->layers[i].v16.assign(DEFAULT_MAX_SEQ_LEN * local_kv_dim, 0);
             cache->layers[i].current_len = 0;
         }
+        memprof_infer("kv-cache-init");
     }
 }
 
@@ -1341,6 +1401,8 @@ Tensor llama_forward_cuda_prefix_batched(const model::LLaMAModel &model, const T
 Tensor llama_logits_gpu_last(const model::LLaMAModel &model, const float *normed_host, size_t hidden_size);
 static Tensor llama_forward_partial_prefill_last(const model::LLaMAModel &model, const Tensor &token_ids,
                                                   KVCache *cache);
+static Tensor llama_forward_partial_continue_last(const model::LLaMAModel &model, const Tensor &token_ids,
+                                                  KVCache *cache);
 Tensor llama_forward_single_token_cuda_graph(const model::LLaMAModel &model, int token_id, size_t pos, KVCache *cache);
 #endif
 
@@ -1524,6 +1586,62 @@ Tensor llama_forward_inference_last(const model::LLaMAModel &model, const Tensor
     return out;
 }
 
+/// CPU continuation prefill: `token_ids` are suffix tokens and `cache`
+/// already holds `pos_begin` positions on every layer. Runs the whole
+/// model batched with pos_offset = pos_begin — the same attention-over-
+/// existing-KV semantics as the CUDA chunked path (compute_head_attention
+/// bounds each query at pos_begin + qi). Returns the last-position logits,
+/// or an empty tensor when not applicable (fresh KV, pipeline parallel,
+/// inconsistent per-layer lengths) so the caller falls back per-token.
+static Tensor llama_forward_cpu_continue_last(const model::LLaMAModel &model, const Tensor &token_ids,
+                                               KVCache *cache)
+{
+    if (cache == nullptr || token_ids.size() < 2 || model.topology().is_pipeline_parallel() ||
+        cache->layers.size() < model.layers().size()) {
+        return Tensor({0});
+    }
+    const size_t pos_begin = cache->layers[0].current_len;
+    if (pos_begin == 0) {
+        return Tensor({0});
+    }
+    const size_t total = model.layers().size();
+    for (size_t i = 1; i < total; ++i) {
+        if (cache->layers[i].current_len != pos_begin) {
+            return Tensor({0});
+        }
+    }
+
+    const auto &cfg = model.config();
+    const size_t seq_len = token_ids.size();
+    const size_t tp_size = static_cast<size_t>(model.topology().tp_size);
+    const size_t hidden_dim = cfg.hidden_size;
+    const size_t head_dim = hidden_dim / cfg.num_attention_heads;
+    const size_t num_local_kv_heads = cfg.num_key_value_heads / tp_size;
+    const size_t local_kv_dim = num_local_kv_heads * head_dim;
+
+    initialize_kv_cache(cache, model, local_kv_dim);
+
+    Tensor hidden_states({seq_len, hidden_dim});
+    preprocess_embeddings(model, token_ids, hidden_states);
+
+    Tensor normed_states({seq_len, hidden_dim});
+    const auto &layer_blocks = model.layers();
+    for (size_t layer_idx = 0; layer_idx < layer_blocks.size(); ++layer_idx) {
+        KVCacheLayer *cl = &cache->layers[layer_idx];
+        llama_attention_layer_cpu(layer_blocks[layer_idx].get(), hidden_states.data(), normed_states.data(), seq_len,
+                                  pos_begin, cfg, model.topology(), cl, static_cast<int>(layer_idx));
+        llama_mlp_layer_cpu(layer_blocks[layer_idx].get(), hidden_states.data(), normed_states.data(), seq_len, cfg,
+                            model.topology());
+    }
+
+    const float *last = hidden_states.data() + (seq_len - 1) * hidden_dim;
+    Tensor final_normed({1, hidden_dim});
+    rms_norm({last, model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, cfg.rms_norm_eps});
+    Tensor logits({1, cfg.vocab_size});
+    compute_logits(model, final_normed, logits, 1, cfg);
+    return logits;
+}
+
 Tensor llama_forward_prefill_continue_last(const model::LLaMAModel &model, const Tensor &token_ids,
                                            KVCache *cache)
 {
@@ -1532,10 +1650,19 @@ Tensor llama_forward_prefill_continue_last(const model::LLaMAModel &model, const
     if (partial_gpu_layers(model) == 0 && model.embed_tokens() && model.embed_tokens()->data.is_gpu()) {
         return llama_forward_cuda_continue_last(model, token_ids, cache);
     }
+    // Partial offload: batched GPU-prefix chunks + batched CPU suffix over
+    // the cached KV. Its GPU-layer KV is device-resident, so the pure-CPU
+    // continuation below must not run for these models.
+    if (partial_gpu_layers(model) > 0) {
+        Tensor partial_logits = llama_forward_partial_continue_last(model, token_ids, cache);
+        if (partial_logits.size() > 0) {
+            return partial_logits;
+        }
+        return Tensor({0});
+    }
 #endif
-    // CPU and partial-offload models keep the per-token continuation path:
-    // their batched prefills assume positions start at 0.
-    return Tensor({0});
+    // CPU-resident models: batched continuation over the cached KV.
+    return llama_forward_cpu_continue_last(model, token_ids, cache);
 }
 
 /// CPU suffix for partial GPU offload: continues the residual stream at
@@ -1577,7 +1704,7 @@ static Tensor llama_forward_suffix_cpu(const model::LLaMAModel &model, float *hi
 /// ever samples the final row, so the {seq,vocab} logits GEMM is skipped.
 /// `hidden` is a {seq_len, hidden_dim} FP32 buffer updated in place.
 static Tensor llama_forward_suffix_cpu_batched(const model::LLaMAModel &model, float *hidden, size_t seq_len,
-                                               KVCache *cache, size_t layer_begin)
+                                               KVCache *cache, size_t layer_begin, size_t pos_begin = 0)
 {
     const auto &cfg = model.config();
     const size_t hidden_dim = cfg.hidden_size;
@@ -1586,8 +1713,11 @@ static Tensor llama_forward_suffix_cpu_batched(const model::LLaMAModel &model, f
     const auto &layer_blocks = model.layers();
     for (size_t i = layer_begin; i < layer_blocks.size(); ++i) {
         KVCacheLayer *cl = (cache != nullptr && i < cache->layers.size()) ? &cache->layers[i] : nullptr;
-        llama_attention_layer_cpu(layer_blocks[i].get(), hidden, normed.data(), seq_len, 0, cfg, model.topology(), cl,
-                                  static_cast<int>(i));
+        // pos_begin > 0: continuation prefill — queries attend the KV
+        // already cached at [0, pos_begin) plus the causal window within
+        // this suffix block (compute_head_attention handles both).
+        llama_attention_layer_cpu(layer_blocks[i].get(), hidden, normed.data(), seq_len, pos_begin, cfg,
+                                  model.topology(), cl, static_cast<int>(i));
         llama_mlp_layer_cpu(layer_blocks[i].get(), hidden, normed.data(), seq_len, cfg, model.topology());
     }
     float *last = hidden + (seq_len - 1) * hidden_dim;
@@ -1604,26 +1734,12 @@ static Tensor llama_forward_suffix_cpu_batched(const model::LLaMAModel &model, f
     return logits;
 }
 
-/// Batched prefill under partial offload: GPU prefix (layers [0, n_gpu))
-/// processes the whole prompt in one pass, one D2H copy hands the residual
-/// stream to the CPU suffix. Returns an empty tensor when the fast path
-/// doesn't apply (non-fresh KV, unsupported weights, tiny prompt) so the
-/// caller falls back to the per-token hybrid path.
-static Tensor llama_forward_partial_prefill_last(const model::LLaMAModel &model, const Tensor &token_ids,
-                                                  KVCache *cache)
+/// Every CPU-suffix layer must have EITHER a dense FP32 Node copy
+/// (proj_dense) OR a dequantizable packed QuantWeight with matching dims
+/// (proj_quant_gemm — one dequant + one GEMM per projection, no per-call
+/// transpose). Shared by the fresh and continuation partial prefills.
+static bool partial_suffix_batched_ready(const model::LLaMAModel &model, size_t ngpu, size_t total)
 {
-    const size_t ngpu = partial_gpu_layers(model);
-    const size_t total = model.layers().size();
-    const size_t seq_len = token_ids.size();
-    if (ngpu == 0 || ngpu >= total || seq_len < 2 || !llama_cuda_prefix_batched_ready(model, ngpu) ||
-        !llama_cuda_prefix_batched_fresh(cache)) {
-        return Tensor({0});
-    }
-    // The CPU suffix batched path needs every projection to have EITHER a
-    // dense FP32 Node copy (proj_dense) OR a dequantizable packed
-    // QuantWeight with matching dims (proj_quant_gemm — one dequant + one
-    // GEMM per projection, no per-call transpose). Require one of the two
-    // on every suffix layer.
     const auto &gcfg = model.config();
     const size_t g_hidden = gcfg.hidden_size;
     const size_t g_tp = static_cast<size_t>(model.topology().tp_size);
@@ -1657,13 +1773,91 @@ static Tensor llama_forward_partial_prefill_last(const model::LLaMAModel &model,
             (blk->down_w.valid() && blk->down_w.in == g_inter && blk->down_w.out == g_hidden &&
              io::quant_weight_dequantizable(blk->down_w));
         if (!(qkv_ok && o_ok && gu_ok && down_ok)) {
-            return Tensor({0});
+            return false;
         }
+    }
+    return true;
+}
+
+/// Batched prefill under partial offload: GPU prefix (layers [0, n_gpu))
+/// processes the whole prompt in one pass, one D2H copy hands the residual
+/// stream to the CPU suffix. Returns an empty tensor when the fast path
+/// doesn't apply (non-fresh KV, unsupported weights, tiny prompt) so the
+/// caller falls back to the per-token hybrid path.
+static Tensor llama_forward_partial_prefill_last(const model::LLaMAModel &model, const Tensor &token_ids,
+                                                  KVCache *cache)
+{
+    const size_t ngpu = partial_gpu_layers(model);
+    const size_t total = model.layers().size();
+    const size_t seq_len = token_ids.size();
+    if (ngpu == 0 || ngpu >= total || seq_len < 2 || !llama_cuda_prefix_batched_ready(model, ngpu) ||
+        !llama_cuda_prefix_batched_fresh(cache)) {
+        return Tensor({0});
+    }
+    if (!partial_suffix_batched_ready(model, ngpu, total)) {
+        return Tensor({0});
     }
     const size_t hidden_dim = model.config().hidden_size;
     std::vector<float> hbuf(seq_len * hidden_dim, 0.0f);
     llama_forward_cuda_prefix_batched(model, token_ids, cache, ngpu, hbuf.data(), hbuf.size());
     return llama_forward_suffix_cpu_batched(model, hbuf.data(), seq_len, cache, ngpu);
+}
+
+/// Continuation prefill under partial offload: the KV cache already holds
+/// `pos_begin` positions on EVERY layer (GPU prefix + CPU suffix alike).
+/// The GPU prefix processes the suffix in bounded chunks — each chunk's
+/// attention covers the whole cached KV via the same pos_begin machinery
+/// as the full-offload chunked path — and the CPU suffix finishes batched
+/// with pos_offset = pos_begin. Returns an empty tensor when not
+/// applicable so the caller falls back to the per-token hybrid path.
+static Tensor llama_forward_partial_continue_last(const model::LLaMAModel &model, const Tensor &token_ids,
+                                                   KVCache *cache)
+{
+    const size_t ngpu = partial_gpu_layers(model);
+    const size_t total = model.layers().size();
+    const size_t seq_len = token_ids.size();
+    if (ngpu == 0 || ngpu >= total || seq_len < 2 || cache == nullptr || cache->layers.size() < total ||
+        !llama_cuda_prefix_batched_ready(model, ngpu) ||
+        !partial_suffix_batched_ready(model, ngpu, total)) {
+        return Tensor({0});
+    }
+    // Uniform prefix length across all layers is the invariant the decode
+    // path maintains; bail to per-token if it doesn't hold.
+    const size_t pos_begin = cache->layers[0].current_len;
+    if (pos_begin == 0) {
+        return Tensor({0});
+    }
+    for (size_t i = 1; i < total; ++i) {
+        if (cache->layers[i].current_len != pos_begin) {
+            return Tensor({0});
+        }
+    }
+
+    const auto &cfg = model.config();
+    const size_t hidden_dim = cfg.hidden_size;
+    const size_t n_heads = cfg.num_attention_heads;
+    const double esz = static_cast<double>(model.embed_tokens()->data.element_size());
+
+    // Chunk the GPU prefix so the {n_heads, chunk, kv_total} score matrix
+    // stays bounded — same budget as the full-offload continuation.
+    const size_t kv_max = pos_begin + seq_len;
+    const double score_budget = 384.0 * 1024.0 * 1024.0;
+    size_t chunk_cap = (size_t)(score_budget / (n_heads * kv_max * esz));
+    chunk_cap = std::max<size_t>(32, std::min<size_t>(chunk_cap, 1024));
+
+    std::vector<float> hbuf(seq_len * hidden_dim, 0.0f);
+    size_t off = 0;
+    while (off < seq_len) {
+        const size_t chunk = std::min(chunk_cap, seq_len - off);
+        Tensor ids({chunk});
+        for (size_t i = 0; i < chunk; ++i) {
+            ids[i] = token_ids[off + i];
+        }
+        llama_forward_cuda_prefix_batched(model, ids, cache, ngpu, hbuf.data() + off * hidden_dim,
+                                          chunk * hidden_dim);
+        off += chunk;
+    }
+    return llama_forward_suffix_cpu_batched(model, hbuf.data(), seq_len, cache, ngpu, pos_begin);
 }
 #endif  // SERIUS_USE_CUDA
 

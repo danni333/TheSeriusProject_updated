@@ -115,25 +115,33 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
 
     // First .gguf found for this model (file path or inside model_dir) —
     // reused for tokenizer/config extraction and for the packed-only
-    // decision that must be known before model construction.
+    // decision that must be known before model construction. Located
+    // unconditionally: when tokenizer.json AND config.json both exist the
+    // fallback blocks below never run, and gating the search inside them
+    // left gguf_candidate empty — silently disabling defer_dense_params
+    // and allocating ~4 B/param of dense FP32 projections that the
+    // packed-only release only frees AFTER the whole GGUF is loaded
+    // (~30 GB transient on 7B-class models).
     std::string gguf_candidate;
-
-    // If no vocab was loaded from JSON, look for GGUF tokenizer in model_path or model_dir
-    if (tokenizer.vocab_size() <= 260) {
-        gguf_candidate.clear();
+    auto find_gguf = [&]() -> std::string {
         if (std::filesystem::is_regular_file(model_path) && model_path.size() >= 5 &&
             model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
-            gguf_candidate = model_path;
-        } else if (std::filesystem::is_directory(model_dir)) {
+            return model_path;
+        }
+        if (std::filesystem::is_directory(model_dir)) {
             for (const auto &entry : std::filesystem::directory_iterator(model_dir)) {
                 std::string p = entry.path().string();
                 if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".gguf") == 0) {
-                    gguf_candidate = p;
-                    break;
+                    return p;
                 }
             }
         }
+        return {};
+    };
+    gguf_candidate = find_gguf();
 
+    // If no vocab was loaded from JSON, look for GGUF tokenizer in model_path or model_dir
+    if (tokenizer.vocab_size() <= 260) {
         if (!gguf_candidate.empty()) {
             auto tok_data = io::load_gguf_tokenizer(gguf_candidate);
             if (tok_data.valid) {
@@ -156,20 +164,6 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
     // If config.json is missing (common with GGUF-only distributions),
     // extract model dimensions directly from the GGUF metadata.
     if (!has_config_json) {
-        gguf_candidate.clear();
-        if (std::filesystem::is_regular_file(model_path) && model_path.size() >= 5 &&
-            model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
-            gguf_candidate = model_path;
-        } else if (std::filesystem::is_directory(model_dir)) {
-            for (const auto &entry : std::filesystem::directory_iterator(model_dir)) {
-                std::string p = entry.path().string();
-                if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".gguf") == 0) {
-                    gguf_candidate = p;
-                    break;
-                }
-            }
-        }
-
         if (!gguf_candidate.empty()) {
             auto mc = io::gguf_to_model_config(gguf_candidate);
             if (mc.vocab_size > 0) {

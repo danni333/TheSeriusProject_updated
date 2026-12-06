@@ -113,7 +113,7 @@ namespace {
 GenParams make_gen_params(size_t max_new, float temp, int top_k, float top_p, uint64_t seed,
                           const std::vector<std::string> &stop, float freq, float pres, int top_logprobs,
                           bool prepend_bos, bool stream, bool include_usage, uint64_t timeout_ms,
-                          const std::string &req_id, const std::string &model_name)
+                          const std::string &req_id, const std::string &model_name, const nlohmann::json *json_schema)
 {
     GenParams gp;
     gp.max_new_tokens = max_new;
@@ -131,6 +131,9 @@ GenParams make_gen_params(size_t max_new, float temp, int top_k, float top_p, ui
     gp.timeout_ms = timeout_ms;
     gp.req_id = req_id;
     gp.model_name = model_name;
+    if (json_schema != nullptr) {
+        gp.json_schema = *json_schema;
+    }
     return gp;
 }
 
@@ -150,12 +153,13 @@ struct GenSubmitResult
 GenSubmitResult llama_gen_submit(LoadedModel *lm, const std::string &prompt, size_t max_new, float temp, int top_k,
                                  float top_p, uint64_t seed, const std::vector<std::string> &stop, float freq,
                                  float pres, int top_logprobs, bool prepend_bos, bool stream, bool include_usage,
-                                 uint64_t timeout_ms, const std::string &req_id, const std::string &model_name)
+                                 uint64_t timeout_ms, const std::string &req_id, const std::string &model_name,
+                                 const nlohmann::json *json_schema)
 {
     if (!lm || !lm->scheduler) return {false, nullptr};
     auto slot = lm->scheduler->submit(
-        prompt, make_gen_params(max_new, temp, top_k, top_p, seed, stop, freq, pres, top_logprobs, prepend_bos,
-                                stream, include_usage, timeout_ms, req_id, model_name));
+        prompt, make_gen_params(max_new, temp, top_k, top_p, seed, stop, freq, pres, top_logprobs, prepend_bos, stream,
+                                include_usage, timeout_ms, req_id, model_name, json_schema));
     return {true, std::move(slot)};
 }
 
@@ -184,8 +188,8 @@ T field_or(const nlohmann::json &body, const char *key, const T &fallback, bool 
 /// OpenAI-shaped error body {"error":{"message","type","param","code"}}.
 /// `param`/`code` are emitted as null when not applicable, matching the
 /// OpenAI API error schema.
-nlohmann::json openai_error_json(const std::string &message, const std::string &type,
-                                 const std::string &param = {}, const std::string &code = {})
+nlohmann::json openai_error_json(const std::string &message, const std::string &type, const std::string &param = {},
+                                 const std::string &code = {})
 {
     nlohmann::json err;
     err["message"] = message;
@@ -374,11 +378,11 @@ LoadedModel Server::load_llama_gguf(const std::string &gguf_path)
 void Server::maybe_create_gen_scheduler(LoadedModel &entry)
 {
     if (config_.max_batch > 1 && entry.llama && entry.tokenizer) {
-        entry.scheduler = std::make_unique<LlamaGenScheduler>(
-            *entry.llama, *entry.tokenizer, config_.max_batch, config_.max_waiting, metrics_.get(),
-            config_.slot_timeout_ms);
-        spdlog::info("Continuous batching enabled: max_batch={}, max_waiting={}, slot_timeout_ms={}",
-                     config_.max_batch, config_.max_waiting, config_.slot_timeout_ms);
+        entry.scheduler =
+            std::make_unique<LlamaGenScheduler>(*entry.llama, *entry.tokenizer, config_.max_batch, config_.max_waiting,
+                                                metrics_.get(), config_.slot_timeout_ms);
+        spdlog::info("Continuous batching enabled: max_batch={}, max_waiting={}, slot_timeout_ms={}", config_.max_batch,
+                     config_.max_waiting, config_.slot_timeout_ms);
         // Honest caveat: batched decode bypasses CUDA graphs and per-slot
         // KV caches forfeit prefix reuse. Full-offload quantized models
         // take the fused M×1 path (F4a); anything else falls back to eager
@@ -783,11 +787,9 @@ void Server::setup_routes()
             rag::EmbedFn query_fn = config_.rag_query_embed_fn;
             rag_->set_embedders(std::move(doc_fn), std::move(query_fn));
         }
-        if (!config_.rag_index_path.empty() &&
-            std::filesystem::exists(config_.rag_index_path) &&
+        if (!config_.rag_index_path.empty() && std::filesystem::exists(config_.rag_index_path) &&
             rag_->load_index(config_.rag_index_path)) {
-            spdlog::info("RAG index loaded: {} chunks from {}", rag_->document_ids().size(),
-                         config_.rag_index_path);
+            spdlog::info("RAG index loaded: {} chunks from {}", rag_->document_ids().size(), config_.rag_index_path);
         } else {
             spdlog::info("RAG enabled (empty index, path={})", config_.rag_index_path);
         }
@@ -1044,13 +1046,12 @@ void Server::setup_routes()
     // interleave with reads.
 
     // Ingest a document: POST /v1/rag/documents {"id"?, "text", "metadata"?}
-    server_.Post("/v1/rag/documents", [this](const httplib::Request &req,
-                                            httplib::Response &res) {
+    server_.Post("/v1/rag/documents", [this](const httplib::Request &req, httplib::Response &res) {
         if (!rag_) {
             res.status = 503;
             res.set_content(
-                nlohmann::json{{"error", {{"message", "RAG is not enabled on this server"},
-                                             {"type", "rag_unavailable"}}}}
+                nlohmann::json{
+                    {"error", {{"message", "RAG is not enabled on this server"}, {"type", "rag_unavailable"}}}}
                     .dump(),
                 "application/json");
             return;
@@ -1058,7 +1059,8 @@ void Server::setup_routes()
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body.empty() ? "{}" : req.body);
-        } catch (const std::exception &) {
+        }
+        catch (const std::exception &) {
             res.status = 400;
             res.set_content("{\"error\":{\"message\":\"Invalid JSON\"}}", "application/json");
             return;
@@ -1074,8 +1076,7 @@ void Server::setup_routes()
         }
         std::string doc_id = id;
         if (doc_id.empty()) {
-            doc_id = "doc_" + std::to_string(
-                std::hash<std::string>{}(text.substr(0, 256)));
+            doc_id = "doc_" + std::to_string(std::hash<std::string>{}(text.substr(0, 256)));
         }
         size_t chunks = 0;
         {
@@ -1092,13 +1093,12 @@ void Server::setup_routes()
     });
 
     // List indexed documents: GET /v1/rag/documents
-    server_.Get("/v1/rag/documents", [this](const httplib::Request &,
-                                           httplib::Response &res) {
+    server_.Get("/v1/rag/documents", [this](const httplib::Request &, httplib::Response &res) {
         if (!rag_) {
             res.status = 503;
             res.set_content(
-                nlohmann::json{{"error", {{"message", "RAG is not enabled on this server"},
-                                             {"type", "rag_unavailable"}}}}
+                nlohmann::json{
+                    {"error", {{"message", "RAG is not enabled on this server"}, {"type", "rag_unavailable"}}}}
                     .dump(),
                 "application/json");
             return;
@@ -1125,43 +1125,38 @@ void Server::setup_routes()
     });
 
     // Remove a document and its chunks: DELETE /v1/rag/documents/{id}
-    server_.Delete(R"(/v1/rag/documents/([^/]+))",
-                   [this](const httplib::Request &req, httplib::Response &res) {
-                       if (!rag_) {
-                           res.status = 503;
-                           res.set_content(
-                               nlohmann::json{{"error",
-                                               {{"message", "RAG is not enabled on this server"},
-                                                {"type", "rag_unavailable"}}}}
-                                   .dump(),
-                               "application/json");
-                           return;
-                       }
-                       const std::string id = req.matches[1].str();
-                       size_t removed_chunks = 0;
-                       {
-                           std::lock_guard<std::mutex> rlk(rag_mutex_);
-                           const size_t before = rag_->document_ids().size();
-                           rag_->remove_document(id);
-                           const size_t after = rag_->document_ids().size();
-                           removed_chunks = before > after ? (before - after) : 0;
-                           if (!config_.rag_index_path.empty()) {
-                               rag_->save_index(config_.rag_index_path);
-                           }
-                       }
-                       res.set_content(
-                           nlohmann::json{{"removed", id}, {"chunks_removed", removed_chunks}}.dump(),
-                           "application/json");
-                   });
-
-    // Search: POST /v1/rag/query {"query", "top_k"?}
-    server_.Post("/v1/rag/query", [this](const httplib::Request &req,
-                                        httplib::Response &res) {
+    server_.Delete(R"(/v1/rag/documents/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         if (!rag_) {
             res.status = 503;
             res.set_content(
-                nlohmann::json{{"error", {{"message", "RAG is not enabled on this server"},
-                                             {"type", "rag_unavailable"}}}}
+                nlohmann::json{
+                    {"error", {{"message", "RAG is not enabled on this server"}, {"type", "rag_unavailable"}}}}
+                    .dump(),
+                "application/json");
+            return;
+        }
+        const std::string id = req.matches[1].str();
+        size_t removed_chunks = 0;
+        {
+            std::lock_guard<std::mutex> rlk(rag_mutex_);
+            const size_t before = rag_->document_ids().size();
+            rag_->remove_document(id);
+            const size_t after = rag_->document_ids().size();
+            removed_chunks = before > after ? (before - after) : 0;
+            if (!config_.rag_index_path.empty()) {
+                rag_->save_index(config_.rag_index_path);
+            }
+        }
+        res.set_content(nlohmann::json{{"removed", id}, {"chunks_removed", removed_chunks}}.dump(), "application/json");
+    });
+
+    // Search: POST /v1/rag/query {"query", "top_k"?}
+    server_.Post("/v1/rag/query", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!rag_) {
+            res.status = 503;
+            res.set_content(
+                nlohmann::json{
+                    {"error", {{"message", "RAG is not enabled on this server"}, {"type", "rag_unavailable"}}}}
                     .dump(),
                 "application/json");
             return;
@@ -1169,7 +1164,8 @@ void Server::setup_routes()
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body.empty() ? "{}" : req.body);
-        } catch (const std::exception &) {
+        }
+        catch (const std::exception &) {
             res.status = 400;
             res.set_content("{\"error\":{\"message\":\"Invalid JSON\"}}", "application/json");
             return;
@@ -1204,13 +1200,12 @@ void Server::setup_routes()
     });
 
     // Clear the whole index: POST /v1/rag/clear
-    server_.Post("/v1/rag/clear", [this](const httplib::Request &,
-                                        httplib::Response &res) {
+    server_.Post("/v1/rag/clear", [this](const httplib::Request &, httplib::Response &res) {
         if (!rag_) {
             res.status = 503;
             res.set_content(
-                nlohmann::json{{"error", {{"message", "RAG is not enabled on this server"},
-                                             {"type", "rag_unavailable"}}}}
+                nlohmann::json{
+                    {"error", {{"message", "RAG is not enabled on this server"}, {"type", "rag_unavailable"}}}}
                     .dump(),
                 "application/json");
             return;
@@ -1273,9 +1268,8 @@ void Server::setup_routes()
         }
         if (!types_ok) {
             res.status = 400;
-            res.set_content(
-                openai_error_json("request fields have wrong JSON types", "invalid_request_error").dump(),
-                "application/json");
+            res.set_content(openai_error_json("request fields have wrong JSON types", "invalid_request_error").dump(),
+                            "application/json");
             return;
         }
         // "user" is accepted for OpenAI parity (end-user id used upstream
@@ -1289,11 +1283,10 @@ void Server::setup_routes()
         }
         if (n_choices != 1) {
             res.status = 400;
-            res.set_content(
-                openai_error_json("n > 1 is not supported (single completion per request)",
-                                  "invalid_request_error", "n")
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("n > 1 is not supported (single completion per request)",
+                                              "invalid_request_error", "n")
+                                .dump(),
+                            "application/json");
             return;
         }
         size_t max_new_capped = max_new_raw;
@@ -1303,9 +1296,9 @@ void Server::setup_routes()
 
         if (!has_messages && prompt_field.empty()) {
             res.status = 400;
-            res.set_content(openai_error_json("messages or prompt is required", "invalid_request_error", "messages")
-                                .dump(),
-                            "application/json");
+            res.set_content(
+                openai_error_json("messages or prompt is required", "invalid_request_error", "messages").dump(),
+                "application/json");
             return;
         }
         if (requested_model.empty()) {
@@ -1331,9 +1324,9 @@ void Server::setup_routes()
         }
         if (!model_available) {
             res.status = 404;
-            res.set_content(openai_error_json("model not found: " + requested_model, "invalid_request_error", "model")
-                                .dump(),
-                            "application/json");
+            res.set_content(
+                openai_error_json("model not found: " + requested_model, "invalid_request_error", "model").dump(),
+                "application/json");
             return;
         }
 
@@ -1364,30 +1357,26 @@ void Server::setup_routes()
 
         if (!std::isfinite(temp) || !std::isfinite(top_p)) {
             res.status = 400;
-            res.set_content(openai_error_json("temperature/top_p must be finite", "invalid_request_error",
-                                              "temperature")
-                                .dump(),
-                            "application/json");
+            res.set_content(
+                openai_error_json("temperature/top_p must be finite", "invalid_request_error", "temperature").dump(),
+                "application/json");
             return;
         }
         if (frequency_penalty < -2.0f || frequency_penalty > 2.0f || presence_penalty < -2.0f ||
             presence_penalty > 2.0f) {
             res.status = 400;
-            res.set_content(
-                openai_error_json("frequency_penalty/presence_penalty must be in [-2, 2]",
-                                  "invalid_request_error", "frequency_penalty")
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("frequency_penalty/presence_penalty must be in [-2, 2]",
+                                              "invalid_request_error", "frequency_penalty")
+                                .dump(),
+                            "application/json");
             return;
         }
-        if (top_logprobs_raw < 0 || top_logprobs_raw > 20 ||
-            (top_logprobs_raw > 0 && !want_logprobs)) {
+        if (top_logprobs_raw < 0 || top_logprobs_raw > 20 || (top_logprobs_raw > 0 && !want_logprobs)) {
             res.status = 400;
-            res.set_content(
-                openai_error_json("top_logprobs must be in [0, 20] and requires logprobs:true",
-                                  "invalid_request_error", "top_logprobs")
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("top_logprobs must be in [0, 20] and requires logprobs:true",
+                                              "invalid_request_error", "top_logprobs")
+                                .dump(),
+                            "application/json");
             return;
         }
         const int top_logprobs = want_logprobs ? top_logprobs_raw : -1;
@@ -1468,11 +1457,10 @@ void Server::setup_routes()
             if (LoadedModel *lm = find_model(requested_model)) {
                 if (lm->llama && lm->tokenizer && prompt_exceeds_context(*lm->llama, *lm->tokenizer, prompt, max_new)) {
                     res.status = 400;
-                    res.set_content(
-                        openai_error_json("prompt + max_tokens exceeds the model context window",
-                                          "invalid_request_error", "max_tokens")
-                            .dump(),
-                        "application/json");
+                    res.set_content(openai_error_json("prompt + max_tokens exceeds the model context window",
+                                                      "invalid_request_error", "max_tokens")
+                                        .dump(),
+                                    "application/json");
                     return;
                 }
             }
@@ -1484,15 +1472,17 @@ void Server::setup_routes()
 
         infer::Sampler sampler(temp, top_k, top_p, resolve_seed(seed_field));
 
+        const nlohmann::json *grammar_schema = response_format.schema.is_object() ? &response_format.schema : nullptr;
+
         if (stream) {
             res.status = 200;
             res.set_header("Cache-Control", "no-cache");
             res.set_header("Connection", "keep-alive");
             res.set_chunked_content_provider(
                 "text/event-stream",
-                [this, prompt, max_new, sampler, req_id, requested_model, is_chatml, stop,
-                 include_usage, frequency_penalty, presence_penalty, top_logprobs, temp, top_k, top_p,
-                 seed_field, timeout_ms](size_t offset, httplib::DataSink &sink) -> bool {
+                [this, prompt, max_new, sampler, req_id, requested_model, is_chatml, stop, include_usage,
+                 frequency_penalty, presence_penalty, top_logprobs, temp, top_k, top_p, seed_field, timeout_ms,
+                 grammar_schema](size_t offset, httplib::DataSink &sink) -> bool {
                     if (offset > 0) {
                         sink.done();
                         return true;
@@ -1506,16 +1496,15 @@ void Server::setup_routes()
                         LoadedModel *lm = find_model(requested_model);
                         GenSubmitResult sub;
                         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
-                            sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p,
-                                                   resolve_seed(seed_field), stop, frequency_penalty,
-                                                   presence_penalty, top_logprobs, !is_chatml, true,
-                                                   include_usage, timeout_ms, req_id, requested_model);
+                            sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p, resolve_seed(seed_field),
+                                                   stop, frequency_penalty, presence_penalty, top_logprobs, !is_chatml,
+                                                   true, include_usage, timeout_ms, req_id, requested_model,
+                                                   grammar_schema);
                         }
                         if (sub.has_scheduler && !sub.slot) {
                             const std::string err =
                                 "data: " +
-                                openai_error_json("generation queue is full", "server_busy", "", "queue_full")
-                                    .dump() +
+                                openai_error_json("generation queue is full", "server_busy", "", "queue_full").dump() +
                                 "\n\ndata: [DONE]\n\n";
                             sink.write(err.data(), err.size());
                         } else if (sub.slot) {
@@ -1524,10 +1513,10 @@ void Server::setup_routes()
                             lock.unlock();
                             gen_slot_stream(sub.slot, sink);
                         } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
-                            stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
-                                         req_id, requested_model, sink, metrics_.get(), &lm->cached_token_ids,
-                                         !is_chatml, stop, include_usage, frequency_penalty, presence_penalty,
-                                         top_logprobs);
+                            stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache, req_id,
+                                         requested_model, sink, metrics_.get(), &lm->cached_token_ids, !is_chatml, stop,
+                                         include_usage, frequency_penalty, presence_penalty, top_logprobs,
+                                         grammar_schema);
                         } else if (lm && lm->transformer && lm->tokenizer) {
                             stream_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, req_id,
                                                requested_model, sink, metrics_.get());
@@ -1564,7 +1553,7 @@ void Server::setup_routes()
         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p, resolve_seed(seed_field), stop,
                                    frequency_penalty, presence_penalty, top_logprobs, !is_chatml, false, false,
-                                   timeout_ms, "", requested_model);
+                                   timeout_ms, "", requested_model, grammar_schema);
         }
         if (sub.has_scheduler && !sub.slot) {
             lock.unlock();
@@ -1582,7 +1571,7 @@ void Server::setup_routes()
         } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             gen_res = generate_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
                                      metrics_.get(), &lm->cached_token_ids, !is_chatml, stop, frequency_penalty,
-                                     presence_penalty, top_logprobs);
+                                     presence_penalty, top_logprobs, grammar_schema);
         } else if (lm && lm->transformer && lm->tokenizer) {
             gen_res = generate_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, metrics_.get());
         } else {
@@ -1597,8 +1586,7 @@ void Server::setup_routes()
         // the model before touching lm again.
         if (gen_res.finish_reason != "timeout" && gen_res.finish_reason != "cancelled" &&
             response_format.kind != ResponseFormat::Kind::None &&
-            !json_output_valid(gen_res.text,
-                               response_format.kind == ResponseFormat::Kind::JsonObject)) {
+            !json_output_valid(gen_res.text, response_format.kind == ResponseFormat::Kind::JsonObject)) {
             GenSubmitResult retry_sub;
             bool retried = false;
             {
@@ -1606,16 +1594,15 @@ void Server::setup_routes()
                 lm = find_model(requested_model);
                 if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
                     if (lm->scheduler) {
-                        retry_sub = llama_gen_submit(lm, prompt + json_retry_suffix(is_chatml), max_new, temp,
-                                                     top_k, top_p, resolve_seed(seed_field), stop,
-                                                     frequency_penalty, presence_penalty, top_logprobs,
-                                                     !is_chatml, false, false, timeout_ms, "", requested_model);
+                        retry_sub = llama_gen_submit(lm, prompt + json_retry_suffix(is_chatml), max_new, temp, top_k,
+                                                     top_p, resolve_seed(seed_field), stop, frequency_penalty,
+                                                     presence_penalty, top_logprobs, !is_chatml, false, false,
+                                                     timeout_ms, "", requested_model, grammar_schema);
                     } else {
-                        gen_res = generate_llama(*lm->llama, *lm->tokenizer,
-                                                 prompt + json_retry_suffix(is_chatml), max_new, sampler,
-                                                 *lm->kv_cache, metrics_.get(), &lm->cached_token_ids,
-                                                 !is_chatml, stop, frequency_penalty, presence_penalty,
-                                                 top_logprobs);
+                        gen_res =
+                            generate_llama(*lm->llama, *lm->tokenizer, prompt + json_retry_suffix(is_chatml), max_new,
+                                           sampler, *lm->kv_cache, metrics_.get(), &lm->cached_token_ids, !is_chatml,
+                                           stop, frequency_penalty, presence_penalty, top_logprobs, grammar_schema);
                         retried = true;
                     }
                 }
@@ -1654,8 +1641,9 @@ void Server::setup_routes()
         out["created"] = created;
         out["model"] = requested_model;
         out["choices"] = nlohmann::json::array();
-        out["choices"].push_back(
-            {{"index", 0}, {"message", {{"role", "assistant"}, {"content", gen_res.text}}}, {"finish_reason", gen_res.finish_reason}});
+        out["choices"].push_back({{"index", 0},
+                                  {"message", {{"role", "assistant"}, {"content", gen_res.text}}},
+                                  {"finish_reason", gen_res.finish_reason}});
         if (top_logprobs >= 0 && !gen_res.logprobs.empty()) {
             nlohmann::json content = nlohmann::json::array();
             for (const auto &e : gen_res.logprobs) {
@@ -1702,9 +1690,8 @@ void Server::setup_routes()
         }
         if (!types_ok) {
             res.status = 400;
-            res.set_content(
-                openai_error_json("request fields have wrong JSON types", "invalid_request_error").dump(),
-                "application/json");
+            res.set_content(openai_error_json("request fields have wrong JSON types", "invalid_request_error").dump(),
+                            "application/json");
             return;
         }
         // "user" is accepted for OpenAI parity (end-user id used upstream
@@ -1726,39 +1713,34 @@ void Server::setup_routes()
         }
         if (n_choices != 1) {
             res.status = 400;
-            res.set_content(
-                openai_error_json("n > 1 is not supported (single completion per request)",
-                                  "invalid_request_error", "n")
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("n > 1 is not supported (single completion per request)",
+                                              "invalid_request_error", "n")
+                                .dump(),
+                            "application/json");
             return;
         }
         if (!std::isfinite(temp) || !std::isfinite(top_p)) {
             res.status = 400;
-            res.set_content(openai_error_json("temperature/top_p must be finite", "invalid_request_error",
-                                              "temperature")
-                                .dump(),
-                            "application/json");
+            res.set_content(
+                openai_error_json("temperature/top_p must be finite", "invalid_request_error", "temperature").dump(),
+                "application/json");
             return;
         }
         if (frequency_penalty < -2.0f || frequency_penalty > 2.0f || presence_penalty < -2.0f ||
             presence_penalty > 2.0f) {
             res.status = 400;
-            res.set_content(
-                openai_error_json("frequency_penalty/presence_penalty must be in [-2, 2]",
-                                  "invalid_request_error", "frequency_penalty")
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("frequency_penalty/presence_penalty must be in [-2, 2]",
+                                              "invalid_request_error", "frequency_penalty")
+                                .dump(),
+                            "application/json");
             return;
         }
-        if (top_logprobs_raw < 0 || top_logprobs_raw > 20 ||
-            (top_logprobs_raw > 0 && !want_logprobs)) {
+        if (top_logprobs_raw < 0 || top_logprobs_raw > 20 || (top_logprobs_raw > 0 && !want_logprobs)) {
             res.status = 400;
-            res.set_content(
-                openai_error_json("top_logprobs must be in [0, 20] and requires logprobs:true",
-                                  "invalid_request_error", "top_logprobs")
-                    .dump(),
-                "application/json");
+            res.set_content(openai_error_json("top_logprobs must be in [0, 20] and requires logprobs:true",
+                                              "invalid_request_error", "top_logprobs")
+                                .dump(),
+                            "application/json");
             return;
         }
         const int top_logprobs = want_logprobs ? top_logprobs_raw : -1;
@@ -1787,10 +1769,9 @@ void Server::setup_routes()
             LoadedModel *lm = find_model(requested_model);
             if (!lm && !(models_.empty() && requested_model == model_name_)) {
                 res.status = 404;
-                res.set_content(openai_error_json("model not found: " + requested_model,
-                                                  "invalid_request_error", "model")
-                                    .dump(),
-                                "application/json");
+                res.set_content(
+                    openai_error_json("model not found: " + requested_model, "invalid_request_error", "model").dump(),
+                    "application/json");
                 return;
             }
             if (lm && lm->llama && lm->tokenizer &&
@@ -1807,6 +1788,8 @@ void Server::setup_routes()
             "cmpl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         const uint64_t timeout_ms = static_cast<uint64_t>(timeout_ms_raw);
 
+        const nlohmann::json *grammar_schema = response_format.schema.is_object() ? &response_format.schema : nullptr;
+
         infer::Sampler sampler(temp, top_k, top_p, resolve_seed(seed_field));
 
         if (stream) {
@@ -1815,9 +1798,9 @@ void Server::setup_routes()
             res.set_header("Connection", "keep-alive");
             res.set_chunked_content_provider(
                 "text/event-stream",
-                [this, prompt, max_new, sampler, req_id, requested_model, stop, frequency_penalty,
-                 presence_penalty, top_logprobs, temp, top_k, top_p, seed_field, timeout_ms](
-                    size_t offset, httplib::DataSink &sink) -> bool {
+                [this, prompt, max_new, sampler, req_id, requested_model, stop, frequency_penalty, presence_penalty,
+                 top_logprobs, temp, top_k, top_p, seed_field, timeout_ms,
+                 grammar_schema](size_t offset, httplib::DataSink &sink) -> bool {
                     if (offset > 0) {
                         sink.done();
                         return true;
@@ -1831,29 +1814,26 @@ void Server::setup_routes()
                         LoadedModel *lm = find_model(requested_model);
                         GenSubmitResult sub;
                         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
-                            sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p,
-                                                   resolve_seed(seed_field), stop, frequency_penalty,
-                                                   presence_penalty, top_logprobs, true, true, false,
-                                                   timeout_ms, req_id, requested_model);
+                            sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p, resolve_seed(seed_field),
+                                                   stop, frequency_penalty, presence_penalty, top_logprobs, true, true,
+                                                   false, timeout_ms, req_id, requested_model, grammar_schema);
                         }
                         if (sub.has_scheduler && !sub.slot) {
                             const std::string err =
                                 "data: " +
-                                openai_error_json("generation queue is full", "server_busy", "", "queue_full")
-                                    .dump() +
+                                openai_error_json("generation queue is full", "server_busy", "", "queue_full").dump() +
                                 "\n\ndata: [DONE]\n\n";
                             sink.write(err.data(), err.size());
                         } else if (sub.slot) {
                             lock.unlock();
                             gen_slot_stream(sub.slot, sink);
                         } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
-                            stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
-                                         req_id, requested_model, sink, metrics_.get(), &lm->cached_token_ids,
-                                         true, stop, false, frequency_penalty, presence_penalty,
-                                         top_logprobs);
+                            stream_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache, req_id,
+                                         requested_model, sink, metrics_.get(), &lm->cached_token_ids, true, stop,
+                                         false, frequency_penalty, presence_penalty, top_logprobs, grammar_schema);
                         } else if (lm && lm->transformer && lm->tokenizer) {
-                            stream_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler,
-                                               req_id, requested_model, sink, metrics_.get());
+                            stream_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, req_id,
+                                               requested_model, sink, metrics_.get());
                         } else {
                             stream_fallback(
                                 "Serius API is running without a loaded model. Load a model to get live "
@@ -1886,8 +1866,8 @@ void Server::setup_routes()
         GenSubmitResult sub;
         if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             sub = llama_gen_submit(lm, prompt, max_new, temp, top_k, top_p, resolve_seed(seed_field), stop,
-                                   frequency_penalty, presence_penalty, top_logprobs, true, false, false,
-                                   timeout_ms, "", requested_model);
+                                   frequency_penalty, presence_penalty, top_logprobs, true, false, false, timeout_ms,
+                                   "", requested_model, grammar_schema);
         }
         if (sub.has_scheduler && !sub.slot) {
             lock.unlock();
@@ -1904,7 +1884,7 @@ void Server::setup_routes()
         } else if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
             gen_res = generate_llama(*lm->llama, *lm->tokenizer, prompt, max_new, sampler, *lm->kv_cache,
                                      metrics_.get(), &lm->cached_token_ids, true, stop, frequency_penalty,
-                                     presence_penalty, top_logprobs);
+                                     presence_penalty, top_logprobs, grammar_schema);
         } else if (lm && lm->transformer && lm->tokenizer) {
             gen_res = generate_transformer(*lm->transformer, *lm->tokenizer, prompt, max_new, sampler, metrics_.get());
         } else {
@@ -1916,23 +1896,22 @@ void Server::setup_routes()
         // may have released it while consuming the slot.
         if (gen_res.finish_reason != "timeout" && gen_res.finish_reason != "cancelled" &&
             response_format.kind != ResponseFormat::Kind::None &&
-            !json_output_valid(gen_res.text,
-                               response_format.kind == ResponseFormat::Kind::JsonObject)) {
+            !json_output_valid(gen_res.text, response_format.kind == ResponseFormat::Kind::JsonObject)) {
             GenSubmitResult retry_sub;
             {
                 std::lock_guard<std::mutex> relock(inference_mutex_);
                 lm = find_model(requested_model);
                 if (lm && lm->llama && lm->tokenizer && lm->kv_cache) {
                     if (lm->scheduler) {
-                        retry_sub = llama_gen_submit(lm, prompt + json_retry_suffix(false), max_new, temp, top_k,
-                                                     top_p, resolve_seed(seed_field), stop, frequency_penalty,
-                                                     presence_penalty, top_logprobs, true, false, false,
-                                                     timeout_ms, "", requested_model);
+                        retry_sub = llama_gen_submit(lm, prompt + json_retry_suffix(false), max_new, temp, top_k, top_p,
+                                                     resolve_seed(seed_field), stop, frequency_penalty,
+                                                     presence_penalty, top_logprobs, true, false, false, timeout_ms, "",
+                                                     requested_model, grammar_schema);
                     } else {
-                        gen_res = generate_llama(*lm->llama, *lm->tokenizer,
-                                                 prompt + json_retry_suffix(false), max_new, sampler,
-                                                 *lm->kv_cache, metrics_.get(), &lm->cached_token_ids, true,
-                                                 stop, frequency_penalty, presence_penalty, top_logprobs);
+                        gen_res =
+                            generate_llama(*lm->llama, *lm->tokenizer, prompt + json_retry_suffix(false), max_new,
+                                           sampler, *lm->kv_cache, metrics_.get(), &lm->cached_token_ids, true, stop,
+                                           frequency_penalty, presence_penalty, top_logprobs, grammar_schema);
                     }
                 }
             }
@@ -2167,8 +2146,7 @@ int Server::run()
     // WebSocket listener for streaming chat (RFC 6455, own TCP socket —
     // httplib has no WS support). Same JSON-in/SSE-out contract as
     // /v1/chat/completions.
-    if (config_.ws_port != 0 && config_.ws_port != config_.port &&
-        config_.ws_port != config_.health_port) {
+    if (config_.ws_port != 0 && config_.ws_port != config_.port && config_.ws_port != config_.health_port) {
         // Not detached: stop() joins it (the accept loop polls stop_requested_
         // every 200 ms, so the join returns promptly).
         ws_thread_ = std::thread([this] { ws_listener_loop(); });

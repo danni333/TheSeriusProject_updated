@@ -24,6 +24,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <unistd.h>
 #endif
@@ -36,6 +37,36 @@ namespace io {
 namespace {
 
 using int4_t = std::int8_t;
+
+// SERIUS_MEMPROF=1: report PrivateUsage only when it reaches a new high —
+// called per tensor inside load_all_tensors so the exact tensor/stage that
+// produces the load-time memory peak is identifiable without a debugger.
+#if defined(_WIN32)
+void memprof_peak(const char *tag)
+{
+    static const bool enabled = [] {
+        char buf[8];
+        size_t len = 0;
+        return getenv_s(&len, buf, sizeof(buf), "SERIUS_MEMPROF") == 0 && len > 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+    static SIZE_T peak = 0;
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
+                              sizeof(pmc))) {
+        return;
+    }
+    if (pmc.PrivateUsage > peak) {
+        peak = pmc.PrivateUsage;
+        std::fprintf(stderr, "[memprof-peak] %-40s private=%.2f GiB ws=%.2f GiB\n", tag,
+                     pmc.PrivateUsage / 1073741824.0, pmc.WorkingSetSize / 1073741824.0);
+    }
+}
+#else
+inline void memprof_peak(const char *) {}
+#endif
 
 constexpr uint32_t GGUF_MAGIC = 0x46554747;  // "GGUF" little-endian
 
@@ -1421,6 +1452,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
     // gguf_packed_only_for): skip the dense FP32 copies of quantized 2D
     // weights; this is where the ~4 B/param RAM saving happens.
     const bool packed_only = quant_out != nullptr && gguf_packed_only_for(path);
+    memprof_peak(packed_only ? "load-tensors-packed-only" : "load-tensors-dense");
 
     for (const auto &info : tensor_infos) {
         // Checked product of dims — crafted shapes must not overflow.
@@ -1461,12 +1493,25 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
         }
 
         const size_t numel = static_cast<size_t>(numel64);
-        std::vector<float> values(numel, 0.0f);
+        // FP32 staging is allocated lazily: in packed-only mode the big
+        // quantized 2D weights never need a dense copy, so their dequant is
+        // skipped entirely — saves both the ~4 B/param transient and the
+        // dequantize CPU pass over the whole model.
+        std::vector<float> values;
         f.seekg(data_base + static_cast<std::streamoff>(info.offset));
 
+        // True when this tensor will NOT land in `result`: packed-only mode
+        // + a QuantWeight that is guaranteed to be emplaced for it.
+        auto need_dense = [&](bool will_pack) {
+            return !(packed_only && will_pack && info.name != "token_embd.weight" &&
+                     info.name != "output.weight");
+        };
+
         if (info.dtype == GGMLType::F32) {
+            values.resize(numel);
             f.read(reinterpret_cast<char *>(values.data()), static_cast<std::streamsize>(numel * sizeof(float)));
         } else if (info.dtype == GGMLType::F16) {
+            values.resize(numel);
             std::vector<uint16_t> half_values(numel);
             f.read(reinterpret_cast<char *>(half_values.data()),
                    static_cast<std::streamsize>(numel * sizeof(uint16_t)));
@@ -1477,8 +1522,12 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = (numel + 31) / 32;
             std::vector<uint8_t> packed(block_count * 18);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            dequantize_q4_0(packed.data(), numel, values.data());
-            if (quant_out != nullptr && shape.size() == 2) {
+            const bool will_pack = quant_out != nullptr && shape.size() == 2;
+            if (need_dense(will_pack)) {
+                values.resize(numel);
+                dequantize_q4_0(packed.data(), numel, values.data());
+            }
+            if (will_pack) {
                 quant::QuantWeight qw;
                 qw.type = quant::QuantType::Q4_0;
                 qw.in = shape[0];
@@ -1490,8 +1539,12 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = (numel + 31) / 32;
             std::vector<uint8_t> packed(block_count * 20);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            dequantize_q4_1(packed.data(), numel, values.data());
-            if (quant_out != nullptr && shape.size() == 2) {
+            const bool will_pack = quant_out != nullptr && shape.size() == 2;
+            if (need_dense(will_pack)) {
+                values.resize(numel);
+                dequantize_q4_1(packed.data(), numel, values.data());
+            }
+            if (will_pack) {
                 quant::QuantWeight qw;
                 qw.type = quant::QuantType::Q4_1;
                 qw.in = shape[0];
@@ -1503,8 +1556,12 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = (numel + 31) / 32;
             std::vector<uint8_t> packed(block_count * 34);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            dequantize_q8_0(packed.data(), numel, values.data());
-            if (quant_out != nullptr && shape.size() == 2) {
+            const bool will_pack = quant_out != nullptr && shape.size() == 2;
+            if (need_dense(will_pack)) {
+                values.resize(numel);
+                dequantize_q8_0(packed.data(), numel, values.data());
+            }
+            if (will_pack) {
                 quant::QuantWeight qw;
                 qw.type = quant::QuantType::Q8_0;
                 qw.in = shape[0];
@@ -1520,9 +1577,13 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 144);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            dequantize_q4_k(packed.data(), numel, values.data());
+            // `packed_ptr` stays valid for the dequant below even when the
+            // native path moves `packed` into qw.bytes (move steals the
+            // buffer, the pointer keeps addressing it).
+            const uint8_t *packed_ptr = packed.data();
+            quant::QuantWeight qw;
+            bool will_pack = false;
             if (quant_out != nullptr && shape.size() == 2) {
-                quant::QuantWeight qw;
                 if (shape[0] % 256 == 0) {
                     // Native Q4_K: raw superblocks go straight to the GPU
                     // repack (kind 6) — ~10% fewer bytes than Q4_1 expansion.
@@ -1530,12 +1591,18 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
                     qw.in = shape[0];
                     qw.out = shape[1];
                     qw.bytes = std::move(packed);
+                    will_pack = true;
                 } else {
                     q4_k_to_q41(packed.data(), numel, shape[0], shape[1], qw);
+                    will_pack = qw.valid();
                 }
-                if (qw.valid()) {
-                    quant_out->emplace(info.name, std::move(qw));
-                }
+            }
+            if (need_dense(will_pack)) {
+                values.resize(numel);
+                dequantize_q4_k(packed_ptr, numel, values.data());
+            }
+            if (will_pack) {
+                quant_out->emplace(info.name, std::move(qw));
             }
         } else if (info.dtype == GGMLType::Q5_K) {
             if (numel % 256 != 0) {
@@ -1545,17 +1612,23 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 176);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            dequantize_q5_k(packed.data(), numel, values.data());
+            const uint8_t *packed_ptr = packed.data();
+            quant::QuantWeight qw;
+            bool will_pack = false;
             // Native Q5_K: raw superblocks feed the GEMV kernels directly.
             if (quant_out != nullptr && shape.size() == 2 && shape[0] % 256 == 0) {
-                quant::QuantWeight qw;
                 qw.type = quant::QuantType::Q5_K;
                 qw.in = shape[0];
                 qw.out = shape[1];
                 qw.bytes = std::move(packed);
-                if (qw.valid()) {
-                    quant_out->emplace(info.name, std::move(qw));
-                }
+                will_pack = qw.valid();
+            }
+            if (need_dense(will_pack)) {
+                values.resize(numel);
+                dequantize_q5_k(packed_ptr, numel, values.data());
+            }
+            if (will_pack) {
+                quant_out->emplace(info.name, std::move(qw));
             }
         } else if (info.dtype == GGMLType::Q6_K) {
             if (numel % 256 != 0) {
@@ -1565,6 +1638,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 210);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_q6_k(packed.data(), numel, values.data());
             // No native Q6_K GEMV kernel: requantize to Q4_1 so these tensors
             // (attn_v, ffn_down in Q4_K_M mixes) still use the fast path.
@@ -1578,6 +1652,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
                 }
             }
         } else if (info.dtype == GGMLType::BF16) {
+            values.resize(numel);
             std::vector<uint16_t> bf16_values(numel);
             f.read(reinterpret_cast<char *>(bf16_values.data()),
                    static_cast<std::streamsize>(numel * sizeof(uint16_t)));
@@ -1595,6 +1670,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = numel / 32;
             std::vector<uint8_t> packed(block_count * 22);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_q5_0(packed.data(), numel, values.data());
             // No native Q5_0 packed kernel: requantize to Q4_1 (same policy as
             // Q6_K above) so these tensors use matvec_q instead of the
@@ -1615,6 +1691,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = numel / 32;
             std::vector<uint8_t> packed(block_count * 24);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_q5_1(packed.data(), numel, values.data());
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
@@ -1631,6 +1708,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 84);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_q2_k(packed.data(), numel, values.data());
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
@@ -1647,6 +1725,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 110);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_q3_k(packed.data(), numel, values.data());
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
@@ -1663,6 +1742,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = numel / 32;
             std::vector<uint8_t> packed(block_count * 18);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_iq4_nl(packed.data(), numel, values.data());
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
@@ -1679,6 +1759,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 136);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_iq4_xs(packed.data(), numel, values.data());
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
@@ -1695,6 +1776,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 54);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_tq1_0(packed.data(), numel, values.data());
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
@@ -1711,6 +1793,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 292);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_q8_k(packed.data(), numel, values.data());
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
@@ -1727,6 +1810,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 66);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+            values.resize(numel);
             dequantize_tq2_0(packed.data(), numel, values.data());
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
@@ -1755,6 +1839,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
         if (packed_only && quant_out != nullptr && shape.size() == 2 &&
             quant_out->count(info.name) != 0 && info.name != "token_embd.weight" &&
             info.name != "output.weight") {
+            memprof_peak((std::string("skip-packed:") + info.name).c_str());
             continue;
         }
 
@@ -1763,8 +1848,10 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
         // per-element operator[], which pays a syncToHost() check per weight.
         std::memcpy(tensor.data(), values.data(), values.size() * sizeof(float));
         result.emplace(info.name, std::move(tensor));
+        memprof_peak((std::string("dense:") + info.name).c_str());
     }
 
+    memprof_peak("load_all_tensors-done");
     return result;
 }
 

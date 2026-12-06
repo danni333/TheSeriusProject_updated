@@ -71,6 +71,7 @@ add_library(serius_core
     moe/load_balance.cpp
     infer/sampler.cpp
     infer/activation_hook.cpp
+    infer/json_grammar.cpp
     infer/llama_inference.cpp
     infer/llama_inference_cuda.cpp
     infer/llama_gpu_offload.cpp
@@ -271,13 +272,6 @@ if(SERIUS_EXPERIMENTAL_KNOWLEDGE)
         ../experimental/knowledge/knowledge_fn.cpp
         ../experimental/knowledge/fact_extractor.cpp
         ../experimental/knowledge/knowledge_base.cpp
-    )
-endif()
-
-if(SERIUS_EXPERIMENTAL_INFERENCE)
-    target_sources(serius_core PRIVATE
-        ../experimental/inference/sampler.cpp
-        ../experimental/inference/generate.cpp
     )
 endif()
 
