@@ -373,6 +373,19 @@ decode) anche se il batching GPU arriva dopo.
 - Opzioni residue: GEMM packed diretto (kernel tiling tipo ggml),
   o dequant peak-memory più basso. Misurare con `serius bench
   --latency-only`.
+- **Fatto (2026-12-06)**: `prefill_llama` nel server decodificava il
+  prompt UN TOKEN ALLA VOLTA (`llama_forward_single_token`, commento
+  "batched prefill disabled") → ~6s per prompt da 1.7k token su 0.5B
+  Q4_K_M. Ora usa `llama_forward_inference_last` (batched CUDA) quando
+  conviene: sempre per prompt freschi, e per suffissi grandi
+  (`suffix*8 > len`) ricalcolando il prefisso — i path batched
+  assumono pos=0 e non attendo al KV esistente, quindi il suffix
+  mid-sequence resta per-token. Misura reale (Qwen2.5-0.5B Q4_K_M,
+  GPU, prompt 911 tok, greedy): **5.43s → 2.57s wall (~2.1x)**,
+  output identico al path per-token (`SERIUS_PREFILL_BATCH=0` come
+  riferimento). Multi-turn con prefisso condiviso grande invariato.
+  Residuo: chunked prefill vero (attention su KV esistente) per
+  suffissi grandi con prefisso riusato.
 
 ### 4. Partial offload performance — IN LAVORAZIONE (era: feature shipped rotta)
 - **2026-11-29 — modelli >VRAM (Q8_0) debuggati end-to-end**:
@@ -576,11 +589,18 @@ decode) anche se il batching GPU arriva dopo.
   grammar/constrained decoding — la compliance dipende dal modello
   (verificato: SmolLM2-135M ignora l'hint; servono modelli più forti).
   Streaming: hint applicato, niente validazione/retry (chunk già inviati).
-- Ancora mancanti: `user`, errori `param`/`code` completi, e se serve un
-  vero `json_schema` vincolante serve un motore grammar (GBNF-style,
-  grosso lavoro — stimato come continuous batching). NOTA: `stop`/
-  `include_usage`/`penalties`/`logprobs`/`response_format` sono ignorati
-  silenziosamente sui modelli `TransformerModel` (path didattico legacy).
+- **Fatto (2026-12-06, Devin)**: `user` accettato su chat+completions
+  (stringa valida, altro tipo → 400 con `param:"user"`; ignorato a
+  runtime — OpenAI lo usa solo per abuse monitoring). Errori
+  riscritti con helper `openai_error_json` → shape completo
+  `{message,type,param,code}` (param/code null se assenti) su tutti i
+  400/404/503/504 dei due endpoint di generazione, SSE inclusi.
+  Test `ServerTest.UserParamAndOpenAIErrorShape`.
+- Ancora mancanti: se serve un vero `json_schema` vincolante serve un
+  motore grammar (GBNF-style, grosso lavoro — stimato come continuous
+  batching). NOTA: `stop`/`include_usage`/`penalties`/`logprobs`/
+  `response_format` sono ignorati silenziosamente sui modelli
+  `TransformerModel` (path didattico legacy).
 - WebSocket non richiesto per ora.
 
 ### 8. Unificazione path inferenza
