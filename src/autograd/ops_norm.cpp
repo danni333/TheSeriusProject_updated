@@ -144,7 +144,7 @@ Node *layernorm(Node *input, Node *gamma, Node *beta, float eps)
     return out;
 }
 
-Node *rmsnorm(Node *input, Node *gamma, float eps)
+Node *rmsnorm(Node *input, Node *gamma, float eps, float weight_offset)
 {
     const Tensor &in_data = input->data;
     Tensor output_data(in_data.shape(), in_data.dtype());
@@ -159,15 +159,16 @@ Node *rmsnorm(Node *input, Node *gamma, float eps)
         float rms = std::sqrt(sum_sq / static_cast<float>(d_model) + eps);
         for (size_t i = 0; i < d_model; ++i)
             output_data.data()[batch_idx * d_model + i] =
-                (in_data.data()[batch_idx * d_model + i] / rms) * gamma->data[i];
+                (in_data.data()[batch_idx * d_model + i] / rms) * (gamma->data[i] + weight_offset);
     }
     Node *out = new Node(std::move(output_data));
     out->children = {input, gamma};
     out->name = "rmsnorm";
-    out->forward_fn = [eps](const std::vector<const Tensor *> &in) -> Tensor {
-        return detail::replay_forward([eps](const std::vector<Node *> &a) { return rmsnorm(a[0], a[1], eps); }, in);
+    out->forward_fn = [eps, weight_offset](const std::vector<const Tensor *> &in) -> Tensor {
+        return detail::replay_forward(
+            [eps, weight_offset](const std::vector<Node *> &a) { return rmsnorm(a[0], a[1], eps, weight_offset); }, in);
     };
-    out->backward_fn = [input, gamma, out, eps]() {
+    out->backward_fn = [input, gamma, out, eps, weight_offset]() {
         if (!input->requires_grad && !gamma->requires_grad) return;
         const Tensor &x = input->data;
         const Tensor &go = out->grad;
@@ -179,13 +180,13 @@ Node *rmsnorm(Node *input, Node *gamma, float eps)
             float rms = std::sqrt(sum_sq / static_cast<float>(d_model) + eps);
             float sum_gy = 0.0F;
             for (size_t j = 0; j < d_model; ++j)
-                sum_gy += go.data()[b * d_model + j] * gamma->data[j] * x.data()[b * d_model + j];
+                sum_gy += go.data()[b * d_model + j] * (gamma->data[j] + weight_offset) * x.data()[b * d_model + j];
             for (size_t i = 0; i < d_model; ++i) {
                 float x_hat = x.data()[b * d_model + i] / rms;
                 if (gamma->requires_grad) gamma->grad[i] += go.data()[b * d_model + i] * x_hat;
                 if (input->requires_grad)
                     input->grad.data()[b * d_model + i] +=
-                        (gamma->data[i] * go.data()[b * d_model + i] / rms) -
+                        ((gamma->data[i] + weight_offset) * go.data()[b * d_model + i] / rms) -
                         (x.data()[b * d_model + i] * sum_gy / (static_cast<float>(d_model) * rms * rms * rms));
             }
         }

@@ -2057,8 +2057,10 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
         if (key == "general.architecture" && type == 8) {
             std::string arch;
             if (read_string_kv_value(f, &arch)) {
-                if (arch == "gemma" || arch == "gemma2") {
+                if (arch == "gemma") {
                     config.architecture = 1;
+                } else if (arch == "gemma2") {
+                    config.architecture = 5;
                 } else if (arch == "mistral" || arch == "mixtral") {
                     config.architecture = 2;
                     if (arch == "mixtral") {
@@ -2071,7 +2073,6 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
                     config.moe_enabled = true;
                 } else if (arch == "phi" || arch == "phi2" || arch == "phi3") {
                     config.architecture = 3;
-                    config.partial_rotary = true;
                 }
             } else {
                 return config;
@@ -2094,7 +2095,9 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
         } else if (skey == "attn_logit_softcapping" && read_float_value(f, type, &fvalue)) {
             // Gemma2 GGUF key for attention softcap
             config.attention_softcap = fvalue;
-        } else if ((skey == "logit_softcap" || skey == "attention.logit_softcap") && read_float_value(f, type, &fvalue)) {
+        } else if ((skey == "logit_softcap" || skey == "attention.logit_softcap" ||
+                    skey == "final_logit_softcapping") &&
+                   read_float_value(f, type, &fvalue)) {
             config.logit_softcap = fvalue;
         } else if (skey == "embedding_scale" && read_float_value(f, type, &fvalue)) {
             config.embedding_scale = fvalue;
@@ -2110,6 +2113,10 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
                 config.n_kv_heads = static_cast<size_t>(value);
             } else if (skey == "attention.head_count_kv") {
                 config.n_kv_heads = static_cast<size_t>(value);
+            } else if (skey == "attention.key_length") {
+                config.head_dim = static_cast<size_t>(value);
+            } else if (skey == "rope.dimension_count") {
+                config.rope_dimension_count = static_cast<size_t>(value);
             } else if (skey == "feed_forward_length") {
                 config.d_ff = static_cast<size_t>(value);
             } else if (skey == "expert_feed_forward_length") {
@@ -2137,6 +2144,14 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
     if (config.architecture == 1 && config.embedding_scale == 1.0f) {
         config.embedding_scale = std::sqrt(static_cast<float>(config.d_model));
     }
+    if (config.architecture == 5 && config.embedding_scale == 1.0f) {
+        config.embedding_scale = std::sqrt(static_cast<float>(config.d_model));
+    }
+    const size_t head_dim = config.head_dim > 0
+                                ? config.head_dim
+                                : (config.n_heads > 0 ? config.d_model / config.n_heads : 0);
+    config.partial_rotary = config.rope_dimension_count > 0 && head_dim > 0 &&
+                            config.rope_dimension_count < head_dim;
     if (config.architecture == 4 && config.moe_enabled && config.top_k == 0) {
         config.top_k = 2;
     }

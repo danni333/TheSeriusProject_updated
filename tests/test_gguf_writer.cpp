@@ -171,8 +171,8 @@ TEST(GGUFWritTest, ParsesLlamaLikeArchitectureMetadata)
         {"mixtral", 4, false, 1.0f},
         {"qwen2moe", 4, false, 1.0f},
         {"gemma", 1, false, 8.0f},
-        {"gemma2", 1, false, 8.0f},
-        {"phi3", 3, true, 1.0f},
+        {"gemma2", 5, false, 8.0f},
+        {"phi3", 3, false, 1.0f},
     };
 
     for (const auto &tc : cases) {

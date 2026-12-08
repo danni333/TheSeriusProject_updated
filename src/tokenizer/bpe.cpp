@@ -547,10 +547,25 @@ void BPETokenizer::load_from_gguf(const io::GGUFTokenizerData &data)
         }
     }
 
-    // Detect tokenizer style
-    is_gpt2_byte_level_ = (vocab_.token_to_id.find("\xc4\xa0") != vocab_.token_to_id.end() &&
-                           vocab_.token_to_id.find(" ") == vocab_.token_to_id.end());
-    is_sentencepiece_ = (!is_gpt2_byte_level_ && vocab_.token_to_id.find("\xe2\x96\x81") != vocab_.token_to_id.end());
+    // The LLaMA SentencePiece vocabularies can also contain the GPT-2 byte
+    // fallback marker Ġ, so prefer the declared GGUF tokenizer model over
+    // token-presence heuristics.
+    const bool has_sentencepiece_marker = vocab_.token_to_id.find("\xe2\x96\x81") != vocab_.token_to_id.end();
+    if (data.tokenizer_model == "llama" || data.tokenizer_model == "spm" ||
+        data.tokenizer_model == "sentencepiece") {
+        is_gpt2_byte_level_ = false;
+        is_sentencepiece_ = true;
+    } else if (data.tokenizer_model == "gpt2" || data.tokenizer_model == "qwen2") {
+        is_gpt2_byte_level_ =
+            vocab_.token_to_id.find("\xc4\xa0") != vocab_.token_to_id.end() &&
+            vocab_.token_to_id.find(" ") == vocab_.token_to_id.end();
+        is_sentencepiece_ = false;
+    } else {
+        is_gpt2_byte_level_ = vocab_.token_to_id.find("\xc4\xa0") != vocab_.token_to_id.end() &&
+                              vocab_.token_to_id.find(" ") == vocab_.token_to_id.end() &&
+                              !has_sentencepiece_marker;
+        is_sentencepiece_ = !is_gpt2_byte_level_ && has_sentencepiece_marker;
+    }
 
     // Build merge table from BPE merges ("token_a token_b" pairs)
     for (size_t rank = 0; rank < data.merges.size(); ++rank) {

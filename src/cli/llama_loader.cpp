@@ -172,14 +172,18 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
                 config.num_hidden_layers = mc.n_layers;
                 config.num_attention_heads = mc.n_heads;
                 config.num_key_value_heads = mc.n_kv_heads;
+                config.head_dim = mc.head_dim;
                 config.intermediate_size = mc.d_ff;
                 config.max_position_embeddings = mc.max_seq_len;
+                config.rotary_dimension_count = mc.rope_dimension_count;
                 config.rope_theta = mc.rope_theta;
                 config.rms_norm_eps = mc.rms_norm_eps;
                 config.sliding_window_size = mc.sliding_window_size;
                 config.attention_softcap = mc.attention_softcap;
                 config.logit_softcap = mc.logit_softcap;
                 config.embedding_scale = mc.embedding_scale;
+                config.norm_weight_offset = mc.norm_weight_offset;
+                config.partial_rotary = mc.partial_rotary;
                 config.moe_enabled = mc.moe_enabled;
                 config.num_experts = mc.num_experts;
                 config.moe_top_k = mc.top_k;
@@ -200,8 +204,10 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
     // / Phi (partial rotary) vs the default LLaMA path.
     if (!gguf_candidate.empty()) {
         const std::string arch = io::gguf_architecture(gguf_candidate);
-        if (arch == "gemma" || arch == "gemma2") {
+        if (arch == "gemma") {
             config.architecture = model::ModelArchitecture::kGemma;
+        } else if (arch == "gemma2") {
+            config.architecture = model::ModelArchitecture::kGemma2;
         } else if (arch == "mixtral") {
             config.architecture = model::ModelArchitecture::kMoE;
         } else if (arch == "mistral") {

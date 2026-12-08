@@ -23,11 +23,12 @@ constexpr float ROPE_THETA_DEFAULT = 10000.0F;
 
 enum class ModelArchitecture
 {
-    kLlama,   // LLaMA 2/3, Qwen 2/2.5: RMSNorm + SiLU/SwiGLU + RoPE pieno + attention densa
-    kGemma,   // Gemma: RMSNorm + GeLU MLP non-gated + softcap + emb scale + attn globale/sliding
-    kMistral, // Mistral: RMSNorm + SiLU/SwiGLU + sliding-window attention + RoPE
-    kPhi,     // Phi: RMSNorm + rotary parziale + RoPE scaling
+    kLlama,   // LLaMA 2/3, Qwen2/2.5
+    kGemma,   // Gemma: GeLU MLP
+    kMistral, // Mistral: sliding-window attention
+    kPhi,     // Phi-3: fused QKV/MLP weights and configurable rotary dimensions
     kMoE,     // Mixtral/Qwen-MoE/DeepSeek: routed expert MLP
+    kGemma2,  // Gemma 2: GeGLU, dual residual norms and alternating attention windows
 };
 
 /// LLaMA/HuggingFace config (config.json from HF).
@@ -39,7 +40,9 @@ struct LLamaConfig
     size_t num_key_value_heads = DEFAULT_NUM_HEADS;  // GQA if < num_attention_heads
     size_t num_hidden_layers = DEFAULT_NUM_LAYERS;
     size_t intermediate_size = DEFAULT_INTERMEDIATE_SIZE;
+    size_t head_dim = 0;  // 0 = hidden_size / num_attention_heads
     size_t max_position_embeddings = DEFAULT_MAX_POS;
+    size_t rotary_dimension_count = 0;  // 0 = full head_dim
     float rms_norm_eps = EPSILON_DEFAULT;
     float rope_theta = ROPE_THETA_DEFAULT;
 
@@ -48,6 +51,7 @@ struct LLamaConfig
     float attention_softcap = 0.0f;   // 0 = disabilitato (Gemma ~30.0)
     float logit_softcap = 0.0f;       // 0 = disabilitato (Gemma ~30.0)
     float embedding_scale = 1.0f;     // Gemma scala gli embedding per sqrt(d_model)
+    float norm_weight_offset = 0.0f;  // Gemma RMSNorm applies (1 + weight)
     bool partial_rotary = false;      // Phi: RoPE solo su un sotto-insieme di dimensioni
     bool layernorm = false;           // true → LayerNorm (con beta) invece di RMSNorm
     bool moe_enabled = false;
@@ -57,13 +61,20 @@ struct LLamaConfig
     size_t moe_shared_intermediate_size = 0;
 };
 
+inline size_t attention_head_dim(const LLamaConfig &config)
+{
+    return config.head_dim > 0
+               ? config.head_dim
+               : (config.num_attention_heads > 0 ? config.hidden_size / config.num_attention_heads : 0);
+}
+
 /// One LLaMA decoder layer: RMSNorm, Q/K/V/O attention, RMSNorm, MLP (gate/up/down + SiLU).
 class LLaMABlock
 {
    public:
     LLaMABlock(const LLamaConfig &config,
                const distributed::DistributedTopology &topology = distributed::DistributedTopology::single_node(),
-               bool defer_dense_params = false);
+               bool defer_dense_params = false, size_t layer_idx = 0);
     ~LLaMABlock();
 
     core::autograd::Node *forward(core::autograd::Node *input, size_t pos_offset = 0) const;
@@ -87,6 +98,8 @@ class LLaMABlock
     std::unique_ptr<core::autograd::Node> v_bias;
     std::unique_ptr<core::autograd::Node> o_proj;
     std::unique_ptr<core::autograd::Node> post_attention_layernorm_weight;
+    std::unique_ptr<core::autograd::Node> pre_feedforward_layernorm_weight;
+    std::unique_ptr<core::autograd::Node> post_feedforward_layernorm_weight;
     std::unique_ptr<core::autograd::Node> gate_proj;
     std::unique_ptr<core::autograd::Node> up_proj;
     std::unique_ptr<core::autograd::Node> down_proj;
@@ -128,6 +141,9 @@ class LLaMABlock
     float embedding_scale_;
     bool partial_rotary_;
     bool layernorm_;
+    float norm_weight_offset_;
+    size_t rotary_dimension_count_;
+    size_t layer_idx_;
     distributed::DistributedTopology topology_;
 };
 

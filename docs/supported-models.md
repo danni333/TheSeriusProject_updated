@@ -8,6 +8,9 @@ List of compatible model architectures and quantization formats.
 |--------------|--------|-------|
 | LLaMA 2/3 | ✅ Fully Supported | Including GQA, RoPE, SwiGLU |
 | Qwen 2/2.5 | ✅ Fully Supported | Including attention variants |
+| Mistral | ⚠️ Partial | GGUF loads and CPU inference applies the configured sliding window. A local 7B Q4_K_M smoke test generated 12 tokens with chat formatting, but output was not semantically useful. CUDA attention does not yet apply the sliding window. |
+| Gemma 2 | ⚠️ Experimental | Local 2B Q4_K_M GGUF loads and runs on CPU, but its first-token prediction differs from llama.cpp on a matched prompt. Semantic support is not validated; CUDA is rejected. |
+| Phi-3 | ⚠️ Partial | Local Mini Q4 GGUF loads on CPU. One arithmetic prompt passed after the tokenizer fix; broader semantic validation remains pending. |
 | Generic Transformer | ✅ Supported | Configurable via JSON |
 | MoE (Mixture of Experts) | ✅ Supported | DeepSeekMoE, Mixtral |
 

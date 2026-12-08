@@ -88,6 +88,24 @@ TEST(TokenizerTest, GgufBpeUsesMergeOrderInsteadOfTokenIds)
     EXPECT_EQ(tokenizer.encode("abc"), (std::vector<TokenId>{1, 5}));
 }
 
+TEST(TokenizerTest, LlamaGgufPrefersSentencepieceOverByteFallbackMarker)
+{
+    io::GGUFTokenizerData data;
+    data.valid = true;
+    data.tokenizer_model = "llama";
+    data.tokens = {"<unk>", "user", "\n", "What", "▁is", "▁", "2", "▁plus", "?", "<start_of_turn>",
+                   "<end_of_turn>", "Ġ"};
+    data.token_types.resize(data.tokens.size(), 1);
+    data.token_types[9] = 3;
+    data.token_types[10] = 3;
+
+    BPETokenizer tokenizer;
+    tokenizer.load_from_gguf(data);
+
+    EXPECT_EQ(tokenizer.encode("<start_of_turn>user\nWhat is 2?<end_of_turn>"),
+              (std::vector<TokenId>{9, 1, 2, 3, 4, 5, 6, 8, 10}));
+}
+
 TEST(TokenizerTest, SaveLoad)
 {
     BPETokenizer tokenizer;

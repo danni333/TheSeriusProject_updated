@@ -36,9 +36,11 @@ struct ModelConfig
     size_t d_model = DEFAULT_D_MODEL;
     size_t n_heads = DEFAULT_N_HEADS;
     size_t n_kv_heads = DEFAULT_N_HEADS;  // KV heads (for GQA), defaults to n_heads
+    size_t head_dim = 0;                  // 0 = d_model / n_heads
     size_t n_layers = DEFAULT_N_LAYERS;
     size_t d_ff = DEFAULT_D_FF;
     size_t max_seq_len = DEFAULT_MAX_SEQ_LEN;
+    size_t rope_dimension_count = 0;  // 0 = full head_dim
     float rope_theta = 10000.0f;
     float rms_norm_eps = 1e-5f;
 
@@ -49,6 +51,7 @@ struct ModelConfig
     float attention_softcap = 0.0f;   // 0 = disabled (Gemma ~30.0)
     float logit_softcap = 0.0f;       // 0 = disabled (Gemma ~30.0)
     float embedding_scale = 1.0f;     // Gemma scales embeddings by sqrt(d_model)
+    float norm_weight_offset = 0.0f; // Gemma RMSNorm applies (1 + weight)
     bool partial_rotary = false;      // Phi: RoPE only on a subset of dims
     bool layernorm = false;           // true -> LayerNorm (with beta) vs RMSNorm
     bool moe_enabled = false;

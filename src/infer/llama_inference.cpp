@@ -22,6 +22,7 @@
 #include <psapi.h>
 #endif
 
+#include "../attention/sliding_window.h"
 #include "activation_hook.h"
 
 #ifdef SERIUS_USE_CUDA
@@ -297,6 +298,7 @@ struct RMSNormArgs
     size_t rows;
     size_t dim;
     float eps;
+    float weight_offset = 0.0F;
 };
 
 static void rms_norm(const RMSNormArgs &args)
@@ -326,13 +328,14 @@ static void rms_norm(const RMSNormArgs &args)
             const __m256 v_rms = _mm256_set1_ps(rms);
             for (; float_idx + AVX_FLOAT_STRIDE <= args.dim; float_idx += AVX_FLOAT_STRIDE) {
                 const __m256 vec_x = _mm256_loadu_ps(in_row + float_idx);
-                const __m256 vec_w = _mm256_loadu_ps(args.weights + float_idx);
+                const __m256 vec_w =
+                    _mm256_add_ps(_mm256_loadu_ps(args.weights + float_idx), _mm256_set1_ps(args.weight_offset));
                 _mm256_storeu_ps(out_row + float_idx, _mm256_mul_ps(_mm256_mul_ps(vec_x, v_rms), vec_w));
             }
         }
 #endif
         for (; float_idx < args.dim; ++float_idx) {
-            out_row[float_idx] = (in_row[float_idx] * rms) * args.weights[float_idx];
+            out_row[float_idx] = (in_row[float_idx] * rms) * (args.weights[float_idx] + args.weight_offset);
         }
     }
 }
@@ -343,13 +346,16 @@ struct RoPEArgs
     size_t seq_len;
     size_t model_dim;
     size_t head_dim;
+    size_t rotary_dim;
     float rope_base;
     size_t pos_offset;
 };
 
 static void apply_rope_inplace(const RoPEArgs &args)
 {
-    const size_t half_dim = args.head_dim / 2;
+    const size_t rotary_dim = args.rotary_dim > 0 ? std::min(args.rotary_dim, args.head_dim) : args.head_dim;
+    SERIUS_CHECK(rotary_dim > 0 && rotary_dim % 2 == 0, "RoPE rotary dimension must be positive and even");
+    const size_t half_dim = rotary_dim / 2;
 
     // Decode fast path (seq_len == 1): inv_freq is position-independent, so
     // cache it; cos/sin for the single position go on the stack. All heads
@@ -358,17 +364,19 @@ static void apply_rope_inplace(const RoPEArgs &args)
         struct InvFreqCache
         {
             size_t head_dim = 0;
+            size_t rotary_dim = 0;
             float rope_base = 0.0F;
             std::vector<float> inv_freq;
         };
         static thread_local InvFreqCache cache;
-        if (cache.head_dim != args.head_dim || cache.rope_base != args.rope_base) {
+        if (cache.head_dim != args.head_dim || cache.rotary_dim != rotary_dim || cache.rope_base != args.rope_base) {
             cache.inv_freq.resize(half_dim);
             for (size_t i = 0; i < half_dim; ++i) {
-                cache.inv_freq[i] =
-                    1.0F / std::pow(args.rope_base, static_cast<float>(2 * i) / static_cast<float>(args.head_dim));
+                cache.inv_freq[i] = 1.0F / std::pow(args.rope_base, static_cast<float>(2 * i) /
+                                                                       static_cast<float>(rotary_dim));
             }
             cache.head_dim = args.head_dim;
+            cache.rotary_dim = rotary_dim;
             cache.rope_base = args.rope_base;
         }
         const float abs_pos = static_cast<float>(args.pos_offset);
@@ -413,8 +421,8 @@ static void apply_rope_inplace(const RoPEArgs &args)
     for (size_t pos = 0; pos < args.seq_len; ++pos) {
         const float abs_pos = static_cast<float>(pos + args.pos_offset);
         for (size_t i = 0; i < half_dim; ++i) {
-            const float freq =
-                1.0F / std::pow(args.rope_base, static_cast<float>(2 * i) / static_cast<float>(args.head_dim));
+            const float freq = 1.0F / std::pow(args.rope_base, static_cast<float>(2 * i) /
+                                                                   static_cast<float>(rotary_dim));
             const float theta = abs_pos * freq;
             cos_table[pos * half_dim + i] = std::cos(theta);
             sin_table[pos * half_dim + i] = std::sin(theta);
@@ -619,7 +627,7 @@ static void compute_qkv_rope(const model::LLaMABlock *block, const Tensor &norme
                              const model::LLamaConfig &cfg)
 {
     const size_t hidden_dim = cfg.hidden_size;
-    const size_t head_dim = hidden_dim / cfg.num_attention_heads;
+    const size_t head_dim = model::attention_head_dim(cfg);
     const size_t local_hidden_dim = query_buf.shape()[1];
     const size_t local_kv_dim = key_buf.shape()[1];
 
@@ -657,6 +665,15 @@ static void compute_qkv_rope(const model::LLaMABlock *block, const Tensor &norme
                 }
                 qkv_done = true;
             }
+        }
+        if (!qkv_done && seq_len == 1 && block->q_w.valid() && block->q_w.in == hidden_dim &&
+            block->q_w.out == local_hidden_dim && block->k_w.valid() && block->k_w.in == hidden_dim &&
+            block->k_w.out == local_kv_dim && block->v_w.valid() && block->v_w.in == hidden_dim &&
+            block->v_w.out == local_kv_dim) {
+            core::blas::matvec_q(block->q_w, normed_tensor.data(), query_buf.data());
+            core::blas::matvec_q(block->k_w, normed_tensor.data(), key_buf.data());
+            core::blas::matvec_q(block->v_w, normed_tensor.data(), value_buf.data());
+            qkv_done = true;
         }
         if (!qkv_done) {
             thread_local std::vector<float> dq_scratch, dq_hf;
@@ -697,8 +714,10 @@ static void compute_qkv_rope(const model::LLaMABlock *block, const Tensor &norme
         add_qkv_bias(value_buf.data(), seq_len, local_kv_dim, block->v_bias->data);
     }
 
-    apply_rope_inplace({query_buf.data(), seq_len, local_hidden_dim, head_dim, cfg.rope_theta, pos_offset});
-    apply_rope_inplace({key_buf.data(), seq_len, local_kv_dim, head_dim, cfg.rope_theta, pos_offset});
+    apply_rope_inplace({query_buf.data(), seq_len, local_hidden_dim, head_dim, cfg.rotary_dimension_count,
+                        cfg.rope_theta, pos_offset});
+    apply_rope_inplace({key_buf.data(), seq_len, local_kv_dim, head_dim, cfg.rotary_dimension_count, cfg.rope_theta,
+                        pos_offset});
 }
 
 /**
@@ -942,6 +961,7 @@ struct HeadAttentionArgs
     size_t seq_len;
     size_t pos_offset;
     size_t total_len;
+    size_t sliding_window_size;
     size_t local_hidden_dim;
     size_t local_kv_dim;
     size_t head_dim;
@@ -951,6 +971,7 @@ struct HeadAttentionArgs
     const Tensor &value_buf;
     KVCacheLayer *cache_layer;
     float attention_scale;
+    float attention_softcap;
     float *attention_out_ptr;
     int layer_idx = -1;  // -1 disables the attention_row observability hook
 };
@@ -980,6 +1001,7 @@ static void compute_head_attention(const HeadAttentionArgs &args)
         // one, key_buf/value_buf only hold the seq_len rows being processed —
         // attending to pos_offset + qi + 1 positions would read out of bounds.
         const size_t npos = (args.cache_layer != nullptr) ? (args.pos_offset + qi + 1) : (qi + 1);
+        const size_t window_start = attention::sliding_window_start(npos - 1, args.sliding_window_size);
         const size_t koff = kv_head_idx * args.head_dim;
         // FP16 KV cache when available (halves attention DRAM traffic).
         // SERIUS_KV_FP32=1 forces the fp32 path for max precision.
@@ -1039,6 +1061,14 @@ static void compute_head_attention(const HeadAttentionArgs &args)
         for (size_t kj = npos; kj < args.total_len; ++kj) {
             scores[kj] = ATTENTION_MASK_VAL;
         }
+        if (args.attention_softcap > 0.0F) {
+            for (size_t kj = 0; kj < npos; ++kj) {
+                scores[kj] = std::tanh(scores[kj] / args.attention_softcap) * args.attention_softcap;
+            }
+        }
+        for (size_t kj = 0; kj < window_start; ++kj) {
+            scores[kj] = ATTENTION_MASK_VAL;
+        }
 
         softmax_rows_inplace({scores, 1, args.total_len});
 
@@ -1060,7 +1090,7 @@ static void compute_head_attention(const HeadAttentionArgs &args)
                 vacc[d] = _mm256_setzero_ps();
             }
             const size_t voff = kv_head_idx * args.head_dim;
-            for (size_t kj = 0; kj < npos; ++kj) {
+            for (size_t kj = window_start; kj < npos; ++kj) {
                 const __m256 s = _mm256_set1_ps(scores[kj]);
                 const size_t vo = kj * args.local_kv_dim + voff;
                 for (size_t d = 0; d < nvec; ++d) {
@@ -1078,7 +1108,7 @@ static void compute_head_attention(const HeadAttentionArgs &args)
             if (kv16) {
                 vrow.resize(args.head_dim);
             }
-            for (size_t kj = 0; kj < npos; ++kj) {
+            for (size_t kj = window_start; kj < npos; ++kj) {
                 const size_t vo = kj * args.local_kv_dim + (kv_head_idx * args.head_dim);
                 const float *v_ptr;
                 if (kv16) {
@@ -1170,7 +1200,7 @@ static void llama_attention_layer_cpu(const model::LLaMABlock *block, float *hid
                                       int layer_idx = -1)
 {
     const size_t hidden_dim = cfg.hidden_size;
-    const size_t head_dim = hidden_dim / cfg.num_attention_heads;
+    const size_t head_dim = model::attention_head_dim(cfg);
     const size_t tp_size = static_cast<size_t>(topology.tp_size);
     const size_t num_local_heads = cfg.num_attention_heads / tp_size;
     const size_t num_local_kv_heads = cfg.num_key_value_heads / tp_size;
@@ -1180,7 +1210,7 @@ static void llama_attention_layer_cpu(const model::LLaMABlock *block, float *hid
     const bool prof = prof::enabled();
     double t_pre0 = prof ? prof::now() : 0.0;
     rms_norm({hidden_states, block->input_layernorm_weight->data.data(), normed_states, seq_len, hidden_dim,
-              cfg.rms_norm_eps});
+              cfg.rms_norm_eps, cfg.norm_weight_offset});
 
     // Decode/prefill scratch buffers: reused across calls (avoids ~8 malloc+memset per layer).
     thread_local std::vector<float> qb, kb, vb, ab, pb;
@@ -1211,9 +1241,13 @@ static void llama_attention_layer_cpu(const model::LLaMABlock *block, float *hid
     double t_hd0 = prof ? prof::now() : 0.0;
     const int nh = static_cast<int>(num_local_heads);
     auto run_head = [&](int h_idx) {
-        compute_head_attention({h_idx, seq_len, pos_offset, total_len, local_hidden_dim, local_kv_dim, head_dim,
-                                num_rep, query_buf, key_buf, value_buf, cache_layer, attention_scale,
-                                attention_out.data(), layer_idx});
+        const size_t layer_window =
+            cfg.architecture == model::ModelArchitecture::kGemma2 && layer_idx >= 0 && (layer_idx % 2 != 0)
+                ? 0
+                : cfg.sliding_window_size;
+        compute_head_attention({h_idx, seq_len, pos_offset, total_len, layer_window, local_hidden_dim, local_kv_dim,
+                                head_dim, num_rep, query_buf, key_buf, value_buf, cache_layer, attention_scale,
+                                cfg.attention_softcap, attention_out.data(), layer_idx});
     };
     if (serius::SpinPool::enabled() && nh >= 2) {
         // Fase 73e/D1: same pool as matvec_q — avoids OMP+spin oversubscription.
@@ -1255,8 +1289,18 @@ static void llama_attention_layer_cpu(const model::LLaMABlock *block, float *hid
         topology.tp_comm->all_reduce(attention_proj.data(), attention_proj.size(), distributed::ReduceOp::Sum);
     }
 
-    for (size_t i = 0; i < seq_len * hidden_dim; ++i) {
-        hidden_states[i] += attention_proj[i];
+    if (cfg.architecture == model::ModelArchitecture::kGemma2) {
+        thread_local std::vector<float> normalized_attention;
+        normalized_attention.resize(seq_len * hidden_dim);
+        rms_norm({attention_proj.data(), block->post_attention_layernorm_weight->data.data(),
+                  normalized_attention.data(), seq_len, hidden_dim, cfg.rms_norm_eps, cfg.norm_weight_offset});
+        for (size_t i = 0; i < seq_len * hidden_dim; ++i) {
+            hidden_states[i] += normalized_attention[i];
+        }
+    } else {
+        for (size_t i = 0; i < seq_len * hidden_dim; ++i) {
+            hidden_states[i] += attention_proj[i];
+        }
     }
     if (prof) {
         prof::acc().attn_post += prof::now() - t_post0;
@@ -1279,8 +1323,12 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
     const bool prof = prof::enabled();
     const double t_mlp0 = prof ? prof::now() : 0.0;
 
-    rms_norm({hidden_states, block->post_attention_layernorm_weight->data.data(), normed_states, seq_len, hidden_dim,
-              rms_norm_eps});
+    const bool is_gemma2 = cfg.architecture == model::ModelArchitecture::kGemma2;
+    const float *mlp_norm_weights =
+        is_gemma2 ? block->pre_feedforward_layernorm_weight->data.data()
+                  : block->post_attention_layernorm_weight->data.data();
+    rms_norm({hidden_states, mlp_norm_weights, normed_states, seq_len, hidden_dim, rms_norm_eps,
+              cfg.norm_weight_offset});
     const double t_rms1 = prof ? prof::now() : 0.0;
 
     // Zero-copy non-owning view on already computed normed_states
@@ -1693,7 +1741,7 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
     const size_t total_mlp_elem = seq_len * intermediate_dim;
     size_t si = 0;
 #if defined(__AVX2__) || defined(_MSC_VER)
-    {
+    if (!is_gemma2) {
         const __m256 v_one = _mm256_set1_ps(1.0F);
         const __m256 v_sign = _mm256_castsi256_ps(_mm256_set1_epi32(0x80000000));
         for (; si + 8 <= total_mlp_elem; si += 8) {
@@ -1707,8 +1755,12 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
 #endif
     for (; si < total_mlp_elem; ++si) {
         const float val = g_ptr[si];
-        const float silu_val = val / (1.0F + std::exp(-val));
-        g_ptr[si] = silu_val * u_ptr[si];
+        const float activated =
+            is_gemma2 ? 0.5F * val *
+                            (1.0F + std::tanh(0.7978845608028654F *
+                                              (val + 0.044715F * val * val * val)))
+                      : val / (1.0F + std::exp(-val));
+        g_ptr[si] = activated * u_ptr[si];
     }
 
     const bool use_quant_down = (seq_len == 1) && block->down_w.valid() && block->down_w.in == intermediate_dim &&
@@ -1732,9 +1784,20 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
         topology.tp_comm->all_reduce(down_proj_out.data(), down_proj_out.size(), distributed::ReduceOp::Sum);
     }
 
-    for (size_t i = 0; i < seq_len * hidden_dim; ++i) {
-        hidden_states[i] += down_proj_out[i];
+    if (is_gemma2) {
+        thread_local std::vector<float> normalized_down;
+        normalized_down.resize(seq_len * hidden_dim);
+        rms_norm({down_proj_out.data(), block->post_feedforward_layernorm_weight->data.data(),
+                  normalized_down.data(), seq_len, hidden_dim, rms_norm_eps, cfg.norm_weight_offset});
+        for (size_t i = 0; i < seq_len * hidden_dim; ++i) {
+            hidden_states[i] += normalized_down[i];
+        }
+    } else {
+        for (size_t i = 0; i < seq_len * hidden_dim; ++i) {
+            hidden_states[i] += down_proj_out[i];
+        }
     }
+
     if (prof) {
         prof::acc().mlp_rest += prof::now() - t_sd0;
     }
@@ -1745,6 +1808,15 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
 
 // --- Forward Declarations of CUDA Path ---
 #ifdef SERIUS_USE_CUDA
+static void ensure_gemma2_cpu_only(const model::LLaMAModel &model)
+{
+    if (model.config().architecture == model::ModelArchitecture::kGemma2 &&
+        (partial_gpu_layers(model) > 0 ||
+         (model.embed_tokens() != nullptr && model.embed_tokens()->data.is_gpu()))) {
+        throw std::runtime_error("Gemma 2 inference currently requires CPU execution; disable GPU layers");
+    }
+}
+
 Tensor llama_forward_cuda(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache);
 Tensor llama_forward_cuda_last(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache);
 Tensor llama_forward_cuda_continue_last(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache);
@@ -1777,6 +1849,14 @@ Tensor llama_forward_single_token_cuda_graph(const model::LLaMAModel &model, int
 static void compute_logits(const model::LLaMAModel &model, const Tensor &final_normed, Tensor &logits, size_t seq_len,
                            const model::LLamaConfig &cfg)
 {
+    auto apply_logit_softcap = [&]() {
+        if (cfg.logit_softcap <= 0.0F) {
+            return;
+        }
+        for (size_t i = 0; i < logits.size(); ++i) {
+            logits[i] = std::tanh(logits[i] / cfg.logit_softcap) * cfg.logit_softcap;
+        }
+    };
     if (seq_len == 1) {
         if (const quant::QuantWeight *lq = model.lm_head_q()) {
             const bool p = prof::enabled();
@@ -1785,6 +1865,7 @@ static void compute_logits(const model::LLaMAModel &model, const Tensor &final_n
             if (p) {
                 prof::acc().g_lm += prof::now() - t0;
             }
+            apply_logit_softcap();
             return;
         }
     }
@@ -1798,12 +1879,14 @@ static void compute_logits(const model::LLaMAModel &model, const Tensor &final_n
     } else {
         core::blas::matmul(final_normed, model.lm_head()->data, logits);
     }
+    apply_logit_softcap();
 }
 
 Tensor llama_forward_inference(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache)
 {
     enable_ftz_daz_once();
 #ifdef SERIUS_USE_CUDA
+    ensure_gemma2_cpu_only(model);
     if (prefill_batch_enabled() && partial_gpu_layers(model) == 0 && model.embed_tokens() &&
         model.embed_tokens()->data.is_gpu()) {
         return llama_forward_cuda(model, token_ids, cache);
@@ -1832,7 +1915,7 @@ Tensor llama_forward_inference(const model::LLaMAModel &model, const Tensor &tok
 
     const size_t tp_size = static_cast<size_t>(model.topology().tp_size);
     const size_t hidden_dim = cfg.hidden_size;
-    const size_t head_dim = hidden_dim / cfg.num_attention_heads;
+    const size_t head_dim = model::attention_head_dim(cfg);
     const size_t num_local_kv_heads = cfg.num_key_value_heads / tp_size;
     const size_t local_kv_dim = num_local_kv_heads * head_dim;
     const float rms_norm_eps = cfg.rms_norm_eps;
@@ -1899,7 +1982,7 @@ Tensor llama_forward_inference(const model::LLaMAModel &model, const Tensor &tok
     // 4. Final Head (Last rank or single rank)
     Tensor final_normed({seq_len, hidden_dim});
     rms_norm({hidden_states.data(), model.norm_weight()->data.data(), final_normed.data(), seq_len, hidden_dim,
-              rms_norm_eps});
+              rms_norm_eps, cfg.norm_weight_offset});
     Tensor logits({seq_len, cfg.vocab_size});
     compute_logits(model, final_normed, logits, seq_len, cfg);
     return logits;
@@ -1908,6 +1991,9 @@ Tensor llama_forward_inference(const model::LLaMAModel &model, const Tensor &tok
 Tensor llama_forward_inference_last(const model::LLaMAModel &model, const Tensor &token_ids, KVCache *cache)
 {
     enable_ftz_daz_once();
+#ifdef SERIUS_USE_CUDA
+    ensure_gemma2_cpu_only(model);
+#endif
     if (!prefill_batch_enabled()) {
         // Batched prefill disabled (SERIUS_PREFILL_BATCH=0) — decode one
         // token at a time instead. llama_forward_single_token dispatches to
@@ -1975,7 +2061,7 @@ static Tensor llama_forward_cpu_continue_last(const model::LLaMAModel &model, co
     const size_t seq_len = token_ids.size();
     const size_t tp_size = static_cast<size_t>(model.topology().tp_size);
     const size_t hidden_dim = cfg.hidden_size;
-    const size_t head_dim = hidden_dim / cfg.num_attention_heads;
+    const size_t head_dim = model::attention_head_dim(cfg);
     const size_t num_local_kv_heads = cfg.num_key_value_heads / tp_size;
     const size_t local_kv_dim = num_local_kv_heads * head_dim;
 
@@ -1996,7 +2082,8 @@ static Tensor llama_forward_cpu_continue_last(const model::LLaMAModel &model, co
 
     const float *last = hidden_states.data() + (seq_len - 1) * hidden_dim;
     Tensor final_normed({1, hidden_dim});
-    rms_norm({last, model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, cfg.rms_norm_eps});
+    rms_norm({last, model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, cfg.rms_norm_eps,
+              cfg.norm_weight_offset});
     Tensor logits({1, cfg.vocab_size});
     compute_logits(model, final_normed, logits, 1, cfg);
     return logits;
@@ -2007,6 +2094,7 @@ Tensor llama_forward_prefill_continue_last(const model::LLaMAModel &model, const
 {
     enable_ftz_daz_once();
 #ifdef SERIUS_USE_CUDA
+    ensure_gemma2_cpu_only(model);
     if (partial_gpu_layers(model) == 0 && model.embed_tokens() && model.embed_tokens()->data.is_gpu()) {
         return llama_forward_cuda_continue_last(model, token_ids, cache);
     }
@@ -2046,7 +2134,8 @@ static Tensor llama_forward_suffix_cpu(const model::LLaMAModel &model, float *hi
         llama_mlp_layer_cpu(layer_blocks[i].get(), hidden, normed.data(), 1, cfg, model.topology());
     }
     Tensor final_normed({1, hidden_dim});
-    rms_norm({hidden, model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, cfg.rms_norm_eps});
+    rms_norm({hidden, model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, cfg.rms_norm_eps,
+              cfg.norm_weight_offset});
     Tensor gl = llama_logits_gpu_last(model, final_normed.data(), hidden_dim);
     if (gl.size() > 0) {
         return gl;
@@ -2082,7 +2171,8 @@ static Tensor llama_forward_suffix_cpu_batched(const model::LLaMAModel &model, f
     }
     float *last = hidden + (seq_len - 1) * hidden_dim;
     Tensor final_normed({1, hidden_dim});
-    rms_norm({last, model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, cfg.rms_norm_eps});
+    rms_norm({last, model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, cfg.rms_norm_eps,
+              cfg.norm_weight_offset});
     // Packed lm_head may be GPU-resident (partial offload uploads it): the
     // logits GEMV is the single biggest CPU cost on large-vocab models.
     Tensor gl = llama_logits_gpu_last(model, final_normed.data(), hidden_dim);
@@ -2247,6 +2337,7 @@ Tensor llama_forward_single_token(const model::LLaMAModel &model, int token_id, 
 {
     enable_ftz_daz_once();
 #ifdef SERIUS_USE_CUDA
+    ensure_gemma2_cpu_only(model);
     const size_t ngpu = partial_gpu_layers(model);
     if (ngpu > 0) {
         return llama_forward_single_token_partial(model, token_id, pos, cache, ngpu);
@@ -2263,7 +2354,7 @@ Tensor llama_forward_single_token(const model::LLaMAModel &model, int token_id, 
     const auto &cfg = model.config();
     const size_t tp_size = static_cast<size_t>(model.topology().tp_size);
     const size_t hidden_dim = cfg.hidden_size;
-    const size_t head_dim = hidden_dim / cfg.num_attention_heads;
+    const size_t head_dim = model::attention_head_dim(cfg);
     const size_t num_local_kv_heads = cfg.num_key_value_heads / tp_size;
     const size_t local_kv_dim = num_local_kv_heads * head_dim;
     const float rms_norm_eps = cfg.rms_norm_eps;
@@ -2353,7 +2444,8 @@ Tensor llama_forward_single_token(const model::LLaMAModel &model, int token_id, 
         const double t_head0 = prof_h ? prof::now() : 0.0;
         Tensor final_normed({1, hidden_dim});
         rms_norm(
-            {hidden_states.data(), model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, rms_norm_eps});
+            {hidden_states.data(), model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, rms_norm_eps,
+             cfg.norm_weight_offset});
         Tensor logits({1, cfg.vocab_size});
         compute_logits(model, final_normed, logits, 1, cfg);
         if (prof_h) {
@@ -2366,7 +2458,8 @@ Tensor llama_forward_single_token(const model::LLaMAModel &model, int token_id, 
     // 4. Final Head
     Tensor final_normed({1, hidden_dim});
     rms_norm(
-        {hidden_states.data(), model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, rms_norm_eps});
+        {hidden_states.data(), model.norm_weight()->data.data(), final_normed.data(), 1, hidden_dim, rms_norm_eps,
+         cfg.norm_weight_offset});
     Tensor logits({1, cfg.vocab_size});
     compute_logits(model, final_normed, logits, 1, cfg);
     if (prof::enabled()) {
@@ -2398,6 +2491,7 @@ std::vector<Tensor> llama_decode_batch(const model::LLaMAModel &model, const std
     std::vector<Tensor> out;
     out.reserve(m);
 #ifdef SERIUS_USE_CUDA
+    ensure_gemma2_cpu_only(model);
     const size_t ngpu = partial_gpu_layers(model);
     const bool gpu_model = model.embed_tokens() && model.embed_tokens()->data.is_gpu();
     if (ngpu == 0 && !gpu_model) {

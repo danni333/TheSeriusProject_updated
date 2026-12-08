@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "../autograd/ops.h"
+#include "../attention/sliding_window.h"
 
 namespace serius {
 namespace model {
@@ -57,11 +58,11 @@ std::unique_ptr<Node> make_param(const std::vector<size_t> &shape, const std::st
 // --- LLaMABlock ---
 
 LLaMABlock::LLaMABlock(const LLamaConfig &config, const distributed::DistributedTopology &topology,
-                       bool defer_dense_params)
+                       bool defer_dense_params, size_t layer_idx)
     : hidden_size_(config.hidden_size),
       n_heads_(config.num_attention_heads),
       n_kv_heads_(config.num_key_value_heads),
-      head_dim_(config.hidden_size / config.num_attention_heads),
+      head_dim_(attention_head_dim(config)),
       rms_norm_eps_(config.rms_norm_eps),
       rope_theta_(config.rope_theta),
       architecture_(config.architecture),
@@ -71,6 +72,9 @@ LLaMABlock::LLaMABlock(const LLamaConfig &config, const distributed::Distributed
       embedding_scale_(config.embedding_scale),
       partial_rotary_(config.partial_rotary),
       layernorm_(config.layernorm),
+      norm_weight_offset_(config.norm_weight_offset),
+      rotary_dimension_count_(config.rotary_dimension_count),
+      layer_idx_(layer_idx),
       topology_(topology)
 {
     const size_t tp_size = static_cast<size_t>(topology_.tp_size);
@@ -93,6 +97,8 @@ LLaMABlock::LLaMABlock(const LLamaConfig &config, const distributed::Distributed
     v_bias = make_param({local_n_kv}, "v_bias");
     o_proj = make_param({local_n_q, hidden_size_}, "o_proj", defer_dense_params);
     post_attention_layernorm_weight = make_param({hidden_size_}, "post_attention_layernorm");
+    pre_feedforward_layernorm_weight = make_param({hidden_size_}, "pre_feedforward_layernorm");
+    post_feedforward_layernorm_weight = make_param({hidden_size_}, "post_feedforward_layernorm");
     gate_proj = make_param({hidden_size_, local_inter}, "gate_proj", defer_dense_params);
     up_proj = make_param({hidden_size_, local_inter}, "up_proj", defer_dense_params);
     down_proj = make_param({local_inter, hidden_size_}, "down_proj", defer_dense_params);
@@ -106,7 +112,7 @@ Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
     const size_t seq_len = input->data.shape()[0];
 
     // Pre-attention norm (Gemma/Mistral/Phi/LLaMA all use RMSNorm)
-    Node *normed = rmsnorm(input, input_layernorm_weight.get(), rms_norm_eps_);
+    Node *normed = rmsnorm(input, input_layernorm_weight.get(), rms_norm_eps_, norm_weight_offset_);
     Node *query_node = matmul(normed, q_proj.get());
     Node *key_node = matmul(normed, k_proj.get());
     Node *value_node = matmul(normed, v_proj.get());
@@ -155,11 +161,14 @@ Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
     const float attention_scale = 1.0F / std::sqrt(static_cast<float>(head_dim_));
 
     // Causal mask; sliding-window mask for Mistral/Gemma sliding layers
+    const size_t window_size =
+        architecture_ == ModelArchitecture::kGemma2 && (layer_idx_ % 2 != 0) ? 0 : sliding_window_size_;
     core::Tensor causal_mask({seq_len, seq_len});
     for (size_t r_idx = 0; r_idx < seq_len; ++r_idx) {
+        const size_t window_start = attention::sliding_window_start(r_idx, window_size);
         for (size_t c_idx = 0; c_idx < seq_len; ++c_idx) {
             bool causal = c_idx > r_idx;
-            bool sliding = sliding_window_size_ > 0 && (r_idx - c_idx) > sliding_window_size_;
+            bool sliding = c_idx < window_start;
             causal_mask.at(r_idx, c_idx) = (causal || sliding) ? ATTENTION_MASK_VAL : 0.0F;
         }
     }
@@ -168,9 +177,14 @@ Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
     context = contiguous(transpose(context, 0, 1));
     context = reshape(context, {seq_len, n_heads_ * head_dim_});
     Node *attn_out = matmul(context, o_proj.get());
+    if (architecture_ == ModelArchitecture::kGemma2) {
+        attn_out = rmsnorm(attn_out, post_attention_layernorm_weight.get(), rms_norm_eps_, norm_weight_offset_);
+    }
     Node *res1 = add(input, attn_out);
 
-    Node *normed2 = rmsnorm(res1, post_attention_layernorm_weight.get(), rms_norm_eps_);
+    Node *normed2 = architecture_ == ModelArchitecture::kGemma2
+                        ? rmsnorm(res1, pre_feedforward_layernorm_weight.get(), rms_norm_eps_, norm_weight_offset_)
+                        : rmsnorm(res1, post_attention_layernorm_weight.get(), rms_norm_eps_, norm_weight_offset_);
 
     // MLP: Gemma uses a non-gated GeLU MLP; LLaMA/Mistral/Phi use gated SwiGLU (SiLU).
     if (architecture_ == ModelArchitecture::kGemma) {
@@ -182,7 +196,7 @@ Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
 
     Node *gate = matmul(normed2, gate_proj.get());
     Node *up_node = matmul(normed2, up_proj.get());
-    gate = silu(gate);
+    gate = architecture_ == ModelArchitecture::kGemma2 ? gelu(gate) : silu(gate);
     Tensor gate_up_t(gate->data.shape());
     for (size_t i = 0; i < gate->data.size(); ++i) {
         gate_up_t[i] = gate->data[i] * up_node->data[i];
@@ -190,6 +204,9 @@ Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
     Node *gate_up = new Node(std::move(gate_up_t));
     gate_up->requires_grad = false;
     Node *mlp_out = matmul(gate_up, down_proj.get());
+    if (architecture_ == ModelArchitecture::kGemma2) {
+        mlp_out = rmsnorm(mlp_out, post_feedforward_layernorm_weight.get(), rms_norm_eps_, norm_weight_offset_);
+    }
     return add(res1, mlp_out);
 }
 
@@ -210,6 +227,8 @@ void LLaMABlock::set_device(hal::DeviceType device) const
     }
     o_proj->data.set_device(device);
     post_attention_layernorm_weight->data.set_device(device);
+    pre_feedforward_layernorm_weight->data.set_device(device);
+    post_feedforward_layernorm_weight->data.set_device(device);
     gate_proj->data.set_device(device);
     up_proj->data.set_device(device);
     down_proj->data.set_device(device);
@@ -237,7 +256,7 @@ LLaMAModel::LLaMAModel(const LLamaConfig &config, const distributed::Distributed
 
     // Only instantiate blocks assigned to this pipeline stage
     for (size_t i = start_layer; i < end_layer; ++i) {
-        layers_.push_back(std::make_unique<LLaMABlock>(config, topology, defer_dense_params));
+        layers_.push_back(std::make_unique<LLaMABlock>(config, topology, defer_dense_params, i));
     }
 
     if (pp_rank == pp_size - 1) {
@@ -280,7 +299,7 @@ core::autograd::Node *LLaMAModel::forward(core::autograd::Node *token_ids) const
     }
 
     if (norm_weight_ != nullptr && lm_head_ != nullptr) {
-        hidden_node = rmsnorm(hidden_node, norm_weight_.get(), config_.rms_norm_eps);
+        hidden_node = rmsnorm(hidden_node, norm_weight_.get(), config_.rms_norm_eps, config_.norm_weight_offset);
         return matmul(hidden_node, lm_head_.get());
     }
     return hidden_node;

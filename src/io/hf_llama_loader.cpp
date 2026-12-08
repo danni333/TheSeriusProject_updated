@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -48,9 +49,38 @@ model::LLamaConfig parse_llama_config(const nlohmann::json &json_data)
     llama_cfg.num_hidden_layers =
         json_data.value("num_hidden_layers", json_data.value("num_layers", llama_cfg.num_hidden_layers));
     llama_cfg.intermediate_size = json_data.value("intermediate_size", llama_cfg.intermediate_size);
+    llama_cfg.head_dim = json_data.value("head_dim", llama_cfg.head_dim);
     llama_cfg.max_position_embeddings = json_data.value("max_position_embeddings", llama_cfg.max_position_embeddings);
     llama_cfg.rms_norm_eps = json_data.value("rms_norm_eps", llama_cfg.rms_norm_eps);
     llama_cfg.rope_theta = json_data.value("rope_theta", llama_cfg.rope_theta);
+    llama_cfg.rotary_dimension_count = json_data.value("rope_dimension_count", llama_cfg.rotary_dimension_count);
+    float partial_rotary_factor = json_data.value("partial_rotary_factor", 1.0F);
+    if (json_data.contains("rope_parameters") && json_data["rope_parameters"].is_object()) {
+        partial_rotary_factor =
+            json_data["rope_parameters"].value("partial_rotary_factor", partial_rotary_factor);
+    }
+    if (partial_rotary_factor < 1.0F && llama_cfg.rotary_dimension_count == 0) {
+        const size_t head_dim =
+            llama_cfg.head_dim > 0 ? llama_cfg.head_dim : llama_cfg.hidden_size / llama_cfg.num_attention_heads;
+        llama_cfg.rotary_dimension_count = static_cast<size_t>(static_cast<float>(head_dim) * partial_rotary_factor);
+    }
+    llama_cfg.partial_rotary = llama_cfg.rotary_dimension_count > 0 &&
+                               llama_cfg.rotary_dimension_count <
+                                   (llama_cfg.head_dim > 0
+                                        ? llama_cfg.head_dim
+                                        : llama_cfg.hidden_size / llama_cfg.num_attention_heads);
+    const std::string model_type = json_data.value("model_type", std::string());
+    if (model_type == "gemma") {
+        llama_cfg.architecture = model::ModelArchitecture::kGemma;
+        llama_cfg.norm_weight_offset = 1.0f;
+        llama_cfg.embedding_scale = std::sqrt(static_cast<float>(llama_cfg.hidden_size));
+    } else if (model_type == "gemma2") {
+        llama_cfg.architecture = model::ModelArchitecture::kGemma2;
+        llama_cfg.norm_weight_offset = 1.0f;
+        llama_cfg.embedding_scale = std::sqrt(static_cast<float>(llama_cfg.hidden_size));
+    } else if (model_type == "phi3") {
+        llama_cfg.architecture = model::ModelArchitecture::kPhi;
+    }
     return llama_cfg;
 }
 
@@ -198,7 +228,7 @@ size_t load_layers_in_range(SafetensorsFile &safetensors_file, model::LLaMAModel
     const size_t tp_size_sz = static_cast<size_t>(tp_size);
 
     const size_t hidden = cfg.hidden_size;
-    const size_t head_dim = hidden / cfg.num_attention_heads;
+    const size_t head_dim = model::attention_head_dim(cfg);
     const size_t local_q_dim = (cfg.num_attention_heads * head_dim) / tp_size_sz;
     const size_t local_kv_dim = (cfg.num_key_value_heads * head_dim) / tp_size_sz;
     const size_t local_inter = cfg.intermediate_size / tp_size_sz;
@@ -510,7 +540,8 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
     const size_t shared_inter_size =
         cfg.moe_shared_intermediate_size > 0 ? cfg.moe_shared_intermediate_size : inter_size;
     const bool has_moe_shared_expert = cfg.moe_shared_intermediate_size > 0;
-    const size_t head_dim = hidden / cfg.num_attention_heads;
+    const size_t head_dim = model::attention_head_dim(cfg);
+    const size_t q_dim = cfg.num_attention_heads * head_dim;
     const size_t kv_dim = cfg.num_key_value_heads * head_dim;
 
     // Packed-only GGUF weights: env override or automatic RAM-based decision
@@ -560,6 +591,30 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             transpose_hf_to_cpp(t.data(), dst, rows, cols);
         }
         return true;
+    };
+    auto split_fused_tensor = [&](const std::vector<std::string> &names, const std::vector<float *> &dsts,
+                                  const std::vector<size_t> &out_dims, size_t in_dim) -> bool {
+        for (const std::string &name : names) {
+            auto it = tensors.find(name);
+            if (it == tensors.end()) {
+                continue;
+            }
+            const core::Tensor &tensor = it->second;
+            const size_t total_out = std::accumulate(out_dims.begin(), out_dims.end(), size_t{0});
+            const size_t expected = total_out * in_dim;
+            if (tensor.size() != expected) {
+                std::cerr << "[Loader] GGUF: shape mismatch for fused tensor '" << name << "' expected=" << expected
+                          << " got=" << tensor.size() << "\n";
+                return false;
+            }
+            size_t row_offset = 0;
+            for (size_t i = 0; i < out_dims.size(); ++i) {
+                transpose_hf_to_cpp(tensor.data() + row_offset * in_dim, dsts[i], out_dims[i], in_dim);
+                row_offset += out_dims[i];
+            }
+            return true;
+        }
+        return false;
     };
 
     // Tensors the model cannot run without. A GGUF that lacks one of these
@@ -622,31 +677,89 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
 
     // Layers — local index li maps to global transformer layer pp_start+li.
     const bool is_gemma = cfg.architecture == model::ModelArchitecture::kGemma;
+    const bool is_gemma2 = cfg.architecture == model::ModelArchitecture::kGemma2;
+    const bool is_phi = cfg.architecture == model::ModelArchitecture::kPhi;
     const bool is_moe = cfg.architecture == model::ModelArchitecture::kMoE;
-    // Gemma GGUFs store Q/K in plain HF order — no RoPE head-pair permutation.
-    const bool do_rope_perm = rope_perm && !is_gemma;
+    // Gemma and Phi GGUFs store Q/K in plain HF order — no RoPE head-pair permutation.
+    const bool do_rope_perm = rope_perm && !is_gemma && !is_gemma2 && !is_phi;
     for (size_t li = 0; li < model->layers().size(); ++li) {
         const size_t l = pp_start + li;
         if (l >= num_layers) break;
         model::LLaMABlock *block = model->layers()[li].get();
         std::string pfx = "blk." + std::to_string(l) + ".";
 
-        if (is_gemma) {
+        if (is_gemma2) {
+            require_tensor_any({pfx + "attn_norm.weight", pfx + "attention_norm.weight"},
+                               block->input_layernorm_weight->data.data(), 1, hidden, false);
+            require_tensor(pfx + "attn_q.weight", block->q_proj->data.data(), q_dim, hidden, true);
+            require_tensor(pfx + "attn_k.weight", block->k_proj->data.data(), kv_dim, hidden, true);
+            require_tensor(pfx + "attn_v.weight", block->v_proj->data.data(), kv_dim, hidden, true);
+            copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, q_dim, false);
+            copy_tensor(pfx + "attn_k.bias", block->k_bias->data.data(), 1, kv_dim, false);
+            copy_tensor(pfx + "attn_v.bias", block->v_bias->data.data(), 1, kv_dim, false);
+            require_tensor_any({pfx + "attn_output.weight", pfx + "attention.output.weight"},
+                               block->o_proj->data.data(), hidden, q_dim, true);
+            require_tensor_any({pfx + "attn_post_norm.weight", pfx + "post_attention_norm.weight",
+                                pfx + "post_attention_layernorm.weight"},
+                               block->post_attention_layernorm_weight->data.data(), 1, hidden, false);
+            require_tensor_any({pfx + "ffn_norm.weight", pfx + "pre_feedforward_layernorm.weight"},
+                               block->pre_feedforward_layernorm_weight->data.data(), 1, hidden, false);
+            require_tensor_any({pfx + "ffn_post_norm.weight", pfx + "post_ffw_norm.weight",
+                                pfx + "post_feedforward_layernorm.weight"},
+                               block->post_feedforward_layernorm_weight->data.data(), 1, hidden, false);
+            require_tensor(pfx + "ffn_gate.weight", block->gate_proj->data.data(), inter_size, hidden, true);
+            require_tensor(pfx + "ffn_up.weight", block->up_proj->data.data(), inter_size, hidden, true);
+            require_tensor(pfx + "ffn_down.weight", block->down_proj->data.data(), hidden, inter_size, true);
+        } else if (is_phi) {
+            require_tensor_any({pfx + "attn_norm.weight"}, block->input_layernorm_weight->data.data(), 1, hidden,
+                               false);
+            const std::vector<std::string> qkv_names = {pfx + "attn_qkv.weight"};
+            const bool qkv_dense = split_fused_tensor(
+                qkv_names,
+                {block->q_proj->data.data(), block->k_proj->data.data(), block->v_proj->data.data()},
+                {q_dim, kv_dim, kv_dim}, hidden);
+            const auto qkv_packed = qmap.find(qkv_names.front());
+            const bool qkv_packed_valid =
+                qkv_packed != qmap.end() && qkv_packed->second.in == hidden &&
+                qkv_packed->second.out == q_dim + 2 * kv_dim && io::quant_weight_dequantizable(qkv_packed->second);
+            if (!qkv_dense && !qkv_packed_valid) {
+                missing_required.push_back(qkv_names.front());
+            }
+            copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, q_dim, false);
+            copy_tensor(pfx + "attn_k.bias", block->k_bias->data.data(), 1, kv_dim, false);
+            copy_tensor(pfx + "attn_v.bias", block->v_bias->data.data(), 1, kv_dim, false);
+            require_tensor(pfx + "attn_output.weight", block->o_proj->data.data(), hidden, q_dim, true);
+            require_tensor(pfx + "ffn_norm.weight", block->post_attention_layernorm_weight->data.data(), 1, hidden,
+                           false);
+            const std::vector<std::string> gate_up_names = {pfx + "ffn_up.weight"};
+            const bool gate_up_dense = split_fused_tensor(
+                gate_up_names, {block->gate_proj->data.data(), block->up_proj->data.data()},
+                {inter_size, inter_size}, hidden);
+            const auto gate_up_packed = qmap.find(gate_up_names.front());
+            const bool gate_up_packed_valid =
+                gate_up_packed != qmap.end() && gate_up_packed->second.in == hidden &&
+                gate_up_packed->second.out == 2 * inter_size &&
+                io::quant_weight_dequantizable(gate_up_packed->second);
+            if (!gate_up_dense && !gate_up_packed_valid) {
+                missing_required.push_back(gate_up_names.front());
+            }
+            require_tensor(pfx + "ffn_down.weight", block->down_proj->data.data(), hidden, inter_size, true);
+        } else if (is_gemma) {
             // Gemma tensor-name candidates: llama.cpp GGUF convention first,
             // then the `attention.*`/`post_attention_norm.*` variants.
             require_tensor_any({pfx + "attn_norm.weight", pfx + "attention_norm.weight"},
                                block->input_layernorm_weight->data.data(), 1, hidden, false);
             require_tensor_any({pfx + "attn_q.weight", pfx + "attention.q_weight"},
-                               block->q_proj->data.data(), hidden, hidden, true);
+                               block->q_proj->data.data(), q_dim, hidden, true);
             require_tensor_any({pfx + "attn_k.weight", pfx + "attention.k_weight"},
                                block->k_proj->data.data(), kv_dim, hidden, true);
             require_tensor_any({pfx + "attn_v.weight", pfx + "attention.v_weight"},
                                block->v_proj->data.data(), kv_dim, hidden, true);
-            copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, hidden, false);
+            copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, q_dim, false);
             copy_tensor(pfx + "attn_k.bias", block->k_bias->data.data(), 1, kv_dim, false);
             copy_tensor(pfx + "attn_v.bias", block->v_bias->data.data(), 1, kv_dim, false);
             require_tensor_any({pfx + "attn_output.weight", pfx + "attention.output.weight"},
-                               block->o_proj->data.data(), hidden, hidden, true);
+                               block->o_proj->data.data(), hidden, q_dim, true);
             require_tensor_any({pfx + "ffn_norm.weight", pfx + "post_attention_norm.weight",
                                 pfx + "post_attention_layernorm.weight"},
                                block->post_attention_layernorm_weight->data.data(), 1, hidden, false);
@@ -655,20 +768,20 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             require_tensor_any({pfx + "ffn_down.weight"}, block->down_proj->data.data(), hidden, inter_size, true);
         } else {
             require_tensor(pfx + "attn_norm.weight", block->input_layernorm_weight->data.data(), 1, hidden, false);
-            require_tensor(pfx + "attn_q.weight", block->q_proj->data.data(), hidden, hidden, true);
+            require_tensor(pfx + "attn_q.weight", block->q_proj->data.data(), q_dim, hidden, true);
             require_tensor(pfx + "attn_k.weight", block->k_proj->data.data(), kv_dim, hidden, true);
             // GGUF permutes Q/K head_dim pairs for RoPE (llama arch only); restore HF ordering.
             // Packed-only loads keep the FP32 buffers empty — the permutation is
             // applied to the packed rows in take_quant() instead.
             if (do_rope_perm && block->q_proj->data.size() > 0) {
-                unpermute_gguf_rope_heads(block->q_proj->data.data(), hidden, hidden, head_dim);
+                unpermute_gguf_rope_heads(block->q_proj->data.data(), hidden, q_dim, head_dim);
                 unpermute_gguf_rope_heads(block->k_proj->data.data(), hidden, kv_dim, head_dim);
             }
             require_tensor(pfx + "attn_v.weight", block->v_proj->data.data(), kv_dim, hidden, true);
-            copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, hidden, false);
+            copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, q_dim, false);
             copy_tensor(pfx + "attn_k.bias", block->k_bias->data.data(), 1, kv_dim, false);
             copy_tensor(pfx + "attn_v.bias", block->v_bias->data.data(), 1, kv_dim, false);
-            require_tensor(pfx + "attn_output.weight", block->o_proj->data.data(), hidden, hidden, true);
+            require_tensor(pfx + "attn_output.weight", block->o_proj->data.data(), hidden, q_dim, true);
             require_tensor(pfx + "ffn_norm.weight", block->post_attention_layernorm_weight->data.data(), 1, hidden, false);
             if (!is_moe) {
                 require_tensor(pfx + "ffn_gate.weight", block->gate_proj->data.data(), inter_size, hidden, true);
@@ -800,15 +913,22 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         if (l >= num_layers) break;
         model::LLaMABlock *block = model->layers()[li].get();
         const std::string p = "blk." + std::to_string(l) + ".";
-        block->q_w = take_quant(p + "attn_q.weight", rope_perm, hidden, hidden);
-        block->k_w = take_quant(p + "attn_k.weight", rope_perm, hidden, kv_dim);
-        block->v_w = take_quant(p + "attn_v.weight", false, hidden, kv_dim);
-        block->o_w = take_quant(p + "attn_output.weight", false, hidden, hidden);
+        if (is_phi) {
+            block->qkv_w = take_quant(p + "attn_qkv.weight", false, hidden, q_dim + 2 * kv_dim);
+            block->gate_up_w = take_quant(p + "ffn_up.weight", false, hidden, 2 * inter_size);
+        } else {
+            block->q_w = take_quant(p + "attn_q.weight", rope_perm, hidden, q_dim);
+            block->k_w = take_quant(p + "attn_k.weight", rope_perm, hidden, kv_dim);
+            block->v_w = take_quant(p + "attn_v.weight", false, hidden, kv_dim);
+        }
+        block->o_w = take_quant(p + "attn_output.weight", false, q_dim, hidden);
         const std::string gate_name = has_moe_shared_expert ? "ffn_gate_shexp.weight" : "ffn_gate.weight";
         const std::string up_name = has_moe_shared_expert ? "ffn_up_shexp.weight" : "ffn_up.weight";
         const std::string down_name = has_moe_shared_expert ? "ffn_down_shexp.weight" : "ffn_down.weight";
-        block->gate_w = take_quant(p + gate_name, false, hidden, shared_inter_size);
-        block->up_w = take_quant(p + up_name, false, hidden, shared_inter_size);
+        if (!is_phi) {
+            block->gate_w = take_quant(p + gate_name, false, hidden, shared_inter_size);
+            block->up_w = take_quant(p + up_name, false, hidden, shared_inter_size);
+        }
         block->down_w = take_quant(p + down_name, false, shared_inter_size, hidden);
         block->moe_router_w = take_quant(p + "ffn_gate_inp.weight", false, hidden, cfg.num_experts);
         if (!block->moe_router_w.valid()) {
@@ -939,8 +1059,12 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             f.bytes.insert(f.bytes.end(), b.bytes.begin(), b.bytes.end());
             return f;
         };
-        block->qkv_w = fuse_rows(block->q_w, block->k_w, block->v_w);
-        block->gate_up_w = fuse_rows2(block->gate_w, block->up_w);
+        if (!block->qkv_w.valid()) {
+            block->qkv_w = fuse_rows(block->q_w, block->k_w, block->v_w);
+        }
+        if (!block->gate_up_w.valid()) {
+            block->gate_up_w = fuse_rows2(block->gate_w, block->up_w);
+        }
         if (l == 0) {
             std::cerr << "[Loader] quant: q=" << static_cast<int>(block->q_w.type)
                       << " k=" << static_cast<int>(block->k_w.type) << " v=" << static_cast<int>(block->v_w.type)
@@ -951,7 +1075,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         // Mixed-type fusion fallback: Q4_K q/k can't fuse with a Q4_1 v
         // (Q6_K-derived). Expand Q4_K members to Q4_1 and retry — the fused
         // GEMV needs one kind per launch.
-        if (!block->qkv_w.valid()) {
+        if (!block->qkv_w.valid() && !is_gemma2) {
             auto as_q41 = [](const quant::QuantWeight &w) -> quant::QuantWeight {
                 if (w.type == quant::QuantType::Q4_K) {
                     return io::quant_weight_q4k_to_q41(w);
@@ -986,7 +1110,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         // fallback in llama_inference still reads the unfused weights when
         // a fused weight is missing or mis-shaped.
         const bool qkv_fused = block->qkv_w.valid() && block->qkv_w.in == hidden &&
-            block->qkv_w.out == hidden + 2 * kv_dim;
+            block->qkv_w.out == q_dim + 2 * kv_dim;
         const bool gu_fused = block->gate_up_w.valid() && block->gate_up_w.in == hidden &&
             block->gate_up_w.out == 2 * inter_size;
         if (qkv_fused) {

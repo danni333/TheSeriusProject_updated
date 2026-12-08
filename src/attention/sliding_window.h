@@ -11,6 +11,11 @@ namespace attention {
 
 using core::Tensor;
 
+/// Return the first key position visible to a query at `query_pos`.
+/// A zero window disables sliding attention; otherwise the window includes
+/// the query position itself.
+size_t sliding_window_start(size_t query_pos, size_t window_size);
+
 /// Creates a sliding window attention mask.
 /// Each position i can only attend to positions in [max(0, i - window_size + 1), i].
 /// The mask is filled with -INFINITY for disallowed positions and 0.0 for allowed ones.

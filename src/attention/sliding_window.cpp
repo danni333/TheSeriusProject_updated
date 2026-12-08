@@ -5,6 +5,14 @@
 namespace serius {
 namespace attention {
 
+size_t sliding_window_start(size_t query_pos, size_t window_size)
+{
+    if (window_size == 0 || query_pos < window_size - 1) {
+        return 0;
+    }
+    return query_pos - window_size + 1;
+}
+
 Tensor sliding_window_mask(size_t seq_len, size_t window_size)
 {
     if (!is_valid_window(seq_len, window_size)) {
@@ -16,7 +24,7 @@ Tensor sliding_window_mask(size_t seq_len, size_t window_size)
     mask.fill(NEG_INF);
 
     for (size_t i = 0; i < seq_len; ++i) {
-        size_t start = (i >= window_size - 1) ? (i - window_size + 1) : 0;
+        const size_t start = sliding_window_start(i, window_size);
         for (size_t j = start; j <= i; ++j) {
             mask.at(i, j) = 0.0f;
         }
@@ -53,8 +61,7 @@ Tensor global_local_mask(size_t seq_len, size_t window_size, const std::vector<s
             // - Row i is global (attends to everything)
             // - Column j is global (global tokens are visible to all)
             // - Column j is within the sliding window of row i
-            bool allowed =
-                is_row_global || is_col_global || (j >= (i >= window_size - 1 ? i - window_size + 1 : 0) && j <= i);
+            bool allowed = is_row_global || is_col_global || (j >= sliding_window_start(i, window_size) && j <= i);
 
             if (allowed) {
                 mask.at(i, j) = 0.0f;

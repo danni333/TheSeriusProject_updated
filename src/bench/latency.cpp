@@ -90,14 +90,17 @@ model::LLamaConfig resolve_config(const std::string &model_path, const std::stri
             cfg.num_hidden_layers = mc.n_layers;
             cfg.num_attention_heads = mc.n_heads;
             cfg.num_key_value_heads = mc.n_kv_heads;
+            cfg.head_dim = mc.head_dim;
             cfg.intermediate_size = mc.d_ff;
             cfg.max_position_embeddings = mc.max_seq_len;
+            cfg.rotary_dimension_count = mc.rope_dimension_count;
             cfg.rope_theta = mc.rope_theta;
             cfg.rms_norm_eps = mc.rms_norm_eps;
             cfg.sliding_window_size = mc.sliding_window_size;
             cfg.attention_softcap = mc.attention_softcap;
             cfg.logit_softcap = mc.logit_softcap;
             cfg.embedding_scale = mc.embedding_scale;
+            cfg.norm_weight_offset = mc.norm_weight_offset;
             cfg.moe_enabled = mc.moe_enabled;
             cfg.num_experts = mc.num_experts;
             cfg.moe_top_k = mc.top_k;
@@ -106,8 +109,10 @@ model::LLamaConfig resolve_config(const std::string &model_path, const std::stri
             // Detect architecture from GGUF metadata so LLaMABlock::forward can
             // branch on Gemma/Mistral/Phi vs the default LLaMA path.
             const std::string arch = io::gguf_architecture(gguf);
-            if (arch == "gemma" || arch == "gemma2") {
+            if (arch == "gemma") {
                 cfg.architecture = model::ModelArchitecture::kGemma;
+            } else if (arch == "gemma2") {
+                cfg.architecture = model::ModelArchitecture::kGemma2;
             } else if (arch == "mixtral") {
                 cfg.architecture = model::ModelArchitecture::kMoE;
             } else if (arch == "mistral") {

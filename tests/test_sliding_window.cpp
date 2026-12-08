@@ -17,6 +17,15 @@ TEST(SlidingWindow, ValidWindow)
     EXPECT_FALSE(is_valid_window(10, 11));
 }
 
+TEST(SlidingWindow, WindowStartUsesWindowIncludingCurrentToken)
+{
+    EXPECT_EQ(sliding_window_start(5, 0), 0u);
+    EXPECT_EQ(sliding_window_start(0, 3), 0u);
+    EXPECT_EQ(sliding_window_start(2, 3), 0u);
+    EXPECT_EQ(sliding_window_start(3, 3), 1u);
+    EXPECT_EQ(sliding_window_start(5, 3), 3u);
+}
+
 TEST(SlidingWindow, MaskShape)
 {
     size_t seq_len = 8;
