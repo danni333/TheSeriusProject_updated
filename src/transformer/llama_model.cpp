@@ -268,6 +268,9 @@ core::autograd::Node *LLaMAModel::forward(core::autograd::Node *token_ids) const
 
     Node *hidden_node = new Node(std::move(hidden_states));
     hidden_node->requires_grad = false;
+    if (config_.embedding_scale != 1.0f) {
+        hidden_node = mul_scalar(hidden_node, config_.embedding_scale);
+    }
     for (size_t layer_idx = 0; layer_idx < layers_.size(); ++layer_idx) {
         hidden_node = layers_[layer_idx]->forward(hidden_node, 0);
     }

@@ -671,6 +671,18 @@ LoadedModel Server::load_llama_dir(const std::string &model_dir_or_config)
             config.attention_softcap = mc.attention_softcap;
             config.logit_softcap = mc.logit_softcap;
             config.embedding_scale = mc.embedding_scale;
+            // Detect architecture from GGUF metadata so LLaMABlock::forward can
+            // branch on Gemma/Mistral/Phi vs the default LLaMA path.
+            const std::string arch = io::gguf_architecture(dir_gguf);
+            if (arch == "gemma" || arch == "gemma2") {
+                config.architecture = model::ModelArchitecture::kGemma;
+            } else if (arch == "mistral" || arch == "mixtral") {
+                config.architecture = model::ModelArchitecture::kMistral;
+            } else if (arch == "phi" || arch == "phi2" || arch == "phi3") {
+                config.architecture = model::ModelArchitecture::kPhi;
+            } else {
+                config.architecture = model::ModelArchitecture::kLlama;
+            }
             vocab_known = true;
         }
     }

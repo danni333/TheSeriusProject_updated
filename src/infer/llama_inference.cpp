@@ -1153,6 +1153,15 @@ static void preprocess_embeddings(const model::LLaMAModel &model, const Tensor &
                       hidden_states.data() + (i * hidden_dim));
         }
     }
+
+    // Gemma scala gli embedding per sqrt(d_model) prima dei blocchi
+    // (LLaMA/Mistral/Phi lasciano embedding_scale = 1.0 -> no-op).
+    const float embedding_scale = model.config().embedding_scale;
+    if (embedding_scale != 1.0f) {
+        for (size_t i = 0; i < hidden_states.size(); ++i) {
+            hidden_states.data()[i] *= embedding_scale;
+        }
+    }
 }
 
 static void llama_attention_layer_cpu(const model::LLaMABlock *block, float *hidden_states, float *normed_states,
