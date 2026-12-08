@@ -77,6 +77,7 @@ struct GGUFTokenizerData
     std::vector<int32_t> token_types;  ///< 1=normal, 3=control, 6=byte, etc.
     std::vector<float> scores;         ///< SentencePiece log-prob scores
     std::vector<std::string> merges;   ///< BPE merge rules: "▁Ġ a" etc.
+    std::string chat_template;         ///< Serialized template from tokenizer.chat_template, if present.
     int32_t bos_token_id = 1;
     int32_t eos_token_id = 2;
     bool valid = false;
@@ -101,10 +102,11 @@ struct GGUFWeightStats
 GGUFWeightStats gguf_weight_stats(const std::string &path);
 
 /// Decide whether GGUF weights should stay packed-only (no dense FP32
-/// copies of the 2D projection weights). SERIUS_GGUF_PACKED_ONLY=1 forces
-/// it on, =0 forces it off; when unset the decision is automatic: packed
-/// mode engages when the ~4 B/param FP32 footprint would exceed ~40% of
-/// total physical RAM (deterministic across the loader's two call sites).
+/// copies of the 2D projection weights and supported 3D MoE expert weights).
+/// SERIUS_GGUF_PACKED_ONLY=1 forces it on, =0 forces it off; when unset the
+/// decision is automatic: packed mode engages when the ~4 B/param FP32
+/// footprint would exceed ~40% of total physical RAM (deterministic across
+/// the loader's two call sites).
 /// Returns false for unreadable files.
 bool gguf_packed_only_for(const std::string &path);
 

@@ -247,6 +247,8 @@ struct ModelDims
     size_t kv_heads = 0;
     size_t inter = 0;
     size_t max_pos = 0;
+    size_t num_experts = 0;
+    size_t experts_per_tok = 0;
     float rms_eps = 1e-5f;
     float rope_theta = 10000.0f;
     std::string arch;
@@ -293,6 +295,10 @@ bool load_config(const fs::path &dir, ModelDims *dims)
     dims->kv_heads = j.value("num_key_value_heads", dims->heads);
     dims->inter = j.value("intermediate_size", j.value("n_ff", 0));
     dims->max_pos = j.value("max_position_embeddings", 0);
+    dims->num_experts = j.value("num_local_experts",
+                                j.value("num_experts", 0));
+    dims->experts_per_tok = j.value("num_experts_per_tok",
+                                    j.value("experts_per_token", 0));
     dims->rms_eps = j.value("rms_norm_eps", dims->rms_eps);
     dims->rope_theta = j.value("rope_theta", dims->rope_theta);
     dims->arch = derive_arch(j);
@@ -669,6 +675,13 @@ bool write_hf_dir_to_gguf(const std::string &hf_dir, const std::string &out_path
     }
     kv_f32(kv, p + "attention.layer_norm_rms_epsilon", dims.rms_eps);
     kv_f32(kv, p + "rope.freq_base", dims.rope_theta);
+    if (dims.num_experts > 0) {
+        kv_u32(kv, p + "expert_count", static_cast<uint32_t>(dims.num_experts));
+    }
+    if (dims.experts_per_tok > 0) {
+        kv_u32(kv, p + "expert_used_count",
+               static_cast<uint32_t>(dims.experts_per_tok));
+    }
 
     if (tok.valid) {
         kv_str(kv, "tokenizer.ggml.model", "gpt2");
@@ -686,6 +699,8 @@ bool write_hf_dir_to_gguf(const std::string &hf_dir, const std::string &out_path
     // general.architecture + general.file_type + 6 unconditional arch keys
     // + conditional head keys + tokenizer entries.
     uint64_t n_kv = 2 + 6 + (dims.heads ? 1 : 0) + (dims.kv_heads ? 1 : 0);
+    n_kv += (dims.num_experts > 0 ? 1 : 0);
+    n_kv += (dims.experts_per_tok > 0 ? 1 : 0);
     if (tok.valid) {
         n_kv += 4 + (tok.bos_id >= 0 ? 1 : 0) + (tok.eos_id >= 0 ? 1 : 0);
     }

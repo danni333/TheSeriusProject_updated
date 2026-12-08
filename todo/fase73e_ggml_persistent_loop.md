@@ -110,3 +110,32 @@ sotto il rumore e sotto il gate C (≥5%).
 altri OS (su Linux GOMP ha wake più costoso — lì potrebbe vincere).
 Default resta OMP. Prossimo gap reale verso llama.cpp: altrove
 (kernel layout, KV quant, graph fusion) — vedi fase73_inferenza_rapida.
+
+## Aggiornamento 2026-12-06 — item 1.3 piano_residuo (D4 + copertura)
+
+Portata a termine la parte residua del loop ggml-style:
+
+- **D4 idle policy implementata**: dopo `kSpinBudget` (1M `_mm_pause`,
+  ~10-40 ms) senza job i worker **parcheggiano su condition_variable**
+  invece di yield-loop infiniti. Il dispatcher fa `notify_all` solo se
+  `sleepers_ > 0`; mutex + re-check di epoch dentro il worker chiudono
+  la race del missed-wakeup; timeout 100 ms come safety net. Senza
+  lavoro il pool torna vicino allo zero CPU (prima: 7 core in
+  Sleep(0)-loop per sempre). `begin_burst/end_burst` restano no-op:
+  la policy è automatica.
+- **Copertura oversubscription chiusa**: `matvec_t_{scalar,avx2,avx512}`
+  (lm_head denso) ora instradano su SpinPool con `SERIUS_SPINPOOL=1`.
+  Restano OMP solo i GEMM densi M>1 (prefill/paths non-quantizzati) —
+  non nel decode packed-GGUF.
+- **A/B re-misurato** (Qwen2.5-0.5B Q4_K_M, `--gpu cpu`, 96 tok,
+  OMP_NUM_THREADS=8, 3 giri alternati): SPINPOOL=0 → 39.47/38.96/40.09
+  tok/s; SPINPOOL=1 → 38.94/39.84/39.12 tok/s. **Parità (~0.5%, rumore)**,
+  output identico (confidence 0.140964). FP16 denso con flag: OK.
+- **Barriere (D3)**: ~5 dispatch/layer (qkv, heads, o, gate_up, down) +
+  lm_head — già in linea o meglio dei ~8 node/layer di ggml; fuse
+  impossibili per dipendenze. Il gap residuo verso llama.cpp è nei
+  kernel GEMV (fase73h/i: ~8-9 vs ~10.6 GB/s), non nelle barriere.
+
+**Esito finale item 1.3**: loop persistente + idle policy + copertura
+completa del decode packed. Misurato **parità** — default resta OMP,
+`SERIUS_SPINPOOL=1` disponibile per retest su altri OS/hardware.

@@ -46,6 +46,11 @@ void InferenceMetrics::on_request_rejected()
     ++requests_rejected_total_;
 }
 
+void InferenceMetrics::on_rate_limited()
+{
+    ++requests_rate_limited_total_;
+}
+
 std::string InferenceMetrics::prometheus_text() const
 {
     std::ostringstream oss;
@@ -73,6 +78,9 @@ std::string InferenceMetrics::prometheus_text() const
     oss << "# HELP llm_requests_rejected_total Rejected requests due to full generation queue\n";
     oss << "# TYPE llm_requests_rejected_total counter\n";
     oss << "llm_requests_rejected_total " << requests_rejected_total_.load(std::memory_order_relaxed) << "\n";
+    oss << "# HELP llm_requests_rate_limited_total Requests rejected by HTTP/WS rate limiter\n";
+    oss << "# TYPE llm_requests_rate_limited_total counter\n";
+    oss << "llm_requests_rate_limited_total " << requests_rate_limited_total_.load(std::memory_order_relaxed) << "\n";
     return oss.str();
 }
 

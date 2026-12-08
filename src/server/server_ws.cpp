@@ -352,7 +352,52 @@ bool ws_recv_message(ws_sock_t fd, std::string &payload, bool &closed)
     }
 }
 
-bool ws_handshake(ws_sock_t fd)
+std::string ws_extract_header_ci(const std::string &req, const std::string &header_name)
+{
+    std::string lower_req = req;
+    std::string lower_hdr = header_name;
+    for (char &c : lower_req) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (char &c : lower_hdr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::string marker = "\r\n" + lower_hdr + ":";
+    const auto pos = lower_req.find(marker);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    auto start = pos + marker.size();
+    while (start < req.size() && (req[start] == ' ' || req[start] == '\t')) {
+        ++start;
+    }
+    const auto end = req.find("\r\n", start);
+    if (end == std::string::npos) {
+        return {};
+    }
+    return req.substr(start, end - start);
+}
+
+std::string ws_extract_api_key(const std::string &req)
+{
+    const std::string auth = ws_extract_header_ci(req, "authorization");
+    const std::string prefix = "Bearer ";
+    if (auth.size() > prefix.size() && auth.rfind(prefix, 0) == 0) {
+        return auth.substr(prefix.size());
+    }
+    const std::string xkey = ws_extract_header_ci(req, "x-api-key");
+    if (!xkey.empty()) {
+        return xkey;
+    }
+    const auto line_end = req.find("\r\n");
+    const std::string line = line_end == std::string::npos ? req : req.substr(0, line_end);
+    const auto qpos = line.find("api_key=");
+    if (qpos != std::string::npos) {
+        const auto start = qpos + 8;
+        const auto stop = line.find_first_of("& ", start);
+        return stop == std::string::npos ? line.substr(start) : line.substr(start, stop - start);
+    }
+    return {};
+}
+
+template <typename AuthFn>
+bool ws_handshake(ws_sock_t fd, AuthFn &&auth_ok, std::string &out_api_key)
 {
     // Read HTTP headers (cap 16 KiB).
     std::string req;
@@ -377,6 +422,12 @@ bool ws_handshake(ws_sock_t fd)
         req.find("websocket") == std::string::npos) {
         const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
         ws_send_raw(fd, bad, std::strlen(bad));
+        return false;
+    }
+    out_api_key = ws_extract_api_key(req);
+    if (!auth_ok(out_api_key)) {
+        const char *unauth = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n";
+        ws_send_raw(fd, unauth, std::strlen(unauth));
         return false;
     }
     std::string key;
@@ -481,10 +532,13 @@ void Server::ws_listener_loop()
 void Server::handle_ws_connection(int client_fd)
 {
     const ws_sock_t fd = static_cast<ws_sock_t>(client_fd);
-    if (!ws_handshake(fd)) {
+    std::string api_key;
+    if (!ws_handshake(fd, [this](const std::string &k) { return check_api_key_value(k); }, api_key)) {
         ws_close_sock(fd);
         return;
     }
+    const std::string rate_key =
+        !api_key.empty() ? ("ws_key:" + api_key) : ("ws_fd:" + std::to_string(static_cast<uint64_t>(fd)));
 
     std::string payload;
     bool closed = false;
@@ -493,15 +547,24 @@ void Server::handle_ws_connection(int client_fd)
         if (payload.empty()) {
             continue;
         }
-        handle_ws_request(static_cast<uintptr_t>(fd), payload);
+        handle_ws_request(static_cast<uintptr_t>(fd), payload, rate_key);
         payload.clear();
     }
     ws_close_sock(fd);
 }
 
-void Server::handle_ws_request(uintptr_t client_fd, const std::string &body_str)
+void Server::handle_ws_request(uintptr_t client_fd, const std::string &body_str, const std::string &rate_key)
 {
     const ws_sock_t fd = static_cast<ws_sock_t>(client_fd);
+    if (rate_limiter_) {
+        const auto rl = rate_limiter_->consume(rate_key);
+        if (!rl.allowed) {
+            metrics_->on_rate_limited();
+            ws_send_frame(fd, 0x1,
+                          "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\"}}");
+            return;
+        }
+    }
     nlohmann::json body;
     try {
         body = nlohmann::json::parse(body_str);

@@ -88,4 +88,12 @@ Questo documento fornisce una panoramica completa di tutte le fasi del progetto 
 
 ---
 
+## 📋 Roadmap commerciali
+
+- **Roadmap prodotto vendibile** (2026-11-23): [roadmap_prodotto_2026-11-23.md](roadmap_prodotto_2026-11-23.md) — baseline benchmark e todo operativi.
+- **Piano residuo** (2026-11-27): [piano_residuo_2026-11-27.md](piano_residuo_2026-11-27.md) — item residui per fasi.
+- **Roadmap cliente** (2026-12-06): [roadmap_cliente_2026-12-06.md](roadmap_cliente_2026-12-06.md) — gap analysis client-readiness e piano d'azione (performance CPU, serving, modelli, release, commerciale).
+
+---
+
 *Ultimo aggiornamento: 15 Novembre 2026*

@@ -8,6 +8,11 @@ OpenAI-compatible HTTP API reference.
 http://localhost:8080
 ```
 
+## Authentication & Rate Limiting
+
+- **API Key Auth** (`--api-key` or `SERIUS_API_KEY` env, comma-separated): when configured, all `/v1/*` HTTP endpoints and WebSocket upgrades require `Authorization: Bearer <key>` or `X-API-Key: <key>` (WS also accepts `?api_key=...`). Missing or invalid keys return `401` (`"code": "invalid_api_key"`). `/health`, `/metrics`, and static UI assets remain open for probes.
+- **Rate Limiting** (`--rate-limit-rps`, `--rate-limit-burst`): per-client token-bucket limiter on `/v1/*` and WS. Responses include `X-RateLimit-Limit` and `X-RateLimit-Remaining`; exceeded clients receive `429` with `Retry-After` and `"code": "rate_limit_exceeded"`.
+
 ## Endpoints
 
 > **Web UI**: `GET /` serve l'interfaccia chat (se `--ui` punta a una directory valida).
@@ -162,6 +167,7 @@ Generate chat completion.
 | top_p | float | 0.9 | Nucleus sampling (0.0-1.0) |
 | top_k | int | 40 | Top-k sampling (0 = disabled) |
 | stream | bool | false | Enable SSE streaming |
+| n | int | 1 | Number of completion choices (`1..16`, both streaming and non-streaming) |
 | timeout_ms | int | 0 | Per-request timeout in ms (batched mode; `0` = server default; `504` on timeout) |
 | rag | bool \| object | false | Retrieve local RAG context when `--rag` is enabled (`true` or `{"enabled": true, "top_k": N}`) |
 

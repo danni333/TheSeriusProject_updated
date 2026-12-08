@@ -680,7 +680,6 @@ void quantize_f32_to_q80(const float *w, size_t in, size_t out, quant::QuantWeig
     }
 }
 
-
 // Dequantize Q8_0 packed rows to dense fp32 in [out][in] row-major order
 // (same layout dequantize_quant_weight_dense produces).
 void q80_dequant_f32(const quant::QuantWeight &w, float *f32)
@@ -1528,6 +1527,12 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
         }
 
         const size_t numel = static_cast<size_t>(numel64);
+        const bool moe_expert_tensor =
+            shape.size() == 3 &&
+            (info.name.find("ffn_gate_exps.weight") != std::string::npos ||
+             info.name.find("ffn_up_exps.weight") != std::string::npos ||
+             info.name.find("ffn_down_exps.weight") != std::string::npos);
+        const size_t packed_out = shape.size() == 3 ? shape[1] * shape[2] : (shape.size() == 2 ? shape[1] : 0);
         // FP32 staging is allocated lazily: in packed-only mode the big
         // quantized 2D weights never need a dense copy, so their dequant is
         // skipped entirely — saves both the ~4 B/param transient and the
@@ -1538,6 +1543,9 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
         // True when this tensor will NOT land in `result`: packed-only mode
         // + a QuantWeight that is guaranteed to be emplaced for it.
         auto need_dense = [&](bool will_pack) {
+            if (info.name.find("ffn_gate_inp.weight") != std::string::npos) {
+                return true;
+            }
             return !(packed_only && will_pack && info.name != "token_embd.weight" &&
                      info.name != "output.weight");
         };
@@ -1557,7 +1565,8 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = (numel + 31) / 32;
             quant::QuantBytes packed(block_count * 18);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            const bool will_pack = quant_out != nullptr && shape.size() == 2;
+            const bool can_pack = shape.size() == 2 || moe_expert_tensor;
+            const bool will_pack = quant_out != nullptr && can_pack && shape[0] % 32 == 0;
             if (need_dense(will_pack)) {
                 values.resize(numel);
                 dequantize_q4_0(packed.data(), numel, values.data());
@@ -1566,7 +1575,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
                 quant::QuantWeight qw;
                 qw.type = quant::QuantType::Q4_0;
                 qw.in = shape[0];
-                qw.out = shape[1];
+                qw.out = packed_out;
                 qw.bytes = std::move(packed);
                 quant_out->emplace(info.name, std::move(qw));
             }
@@ -1574,7 +1583,8 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = (numel + 31) / 32;
             quant::QuantBytes packed(block_count * 20);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            const bool will_pack = quant_out != nullptr && shape.size() == 2;
+            const bool can_pack = shape.size() == 2 || moe_expert_tensor;
+            const bool will_pack = quant_out != nullptr && can_pack && shape[0] % 32 == 0;
             if (need_dense(will_pack)) {
                 values.resize(numel);
                 dequantize_q4_1(packed.data(), numel, values.data());
@@ -1583,7 +1593,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
                 quant::QuantWeight qw;
                 qw.type = quant::QuantType::Q4_1;
                 qw.in = shape[0];
-                qw.out = shape[1];
+                qw.out = packed_out;
                 qw.bytes = std::move(packed);
                 quant_out->emplace(info.name, std::move(qw));
             }
@@ -1591,7 +1601,8 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t block_count = (numel + 31) / 32;
             quant::QuantBytes packed(block_count * 34);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            const bool will_pack = quant_out != nullptr && shape.size() == 2;
+            const bool can_pack = shape.size() == 2 || moe_expert_tensor;
+            const bool will_pack = quant_out != nullptr && can_pack && shape[0] % 32 == 0;
             if (need_dense(will_pack)) {
                 values.resize(numel);
                 dequantize_q8_0(packed.data(), numel, values.data());
@@ -1600,7 +1611,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
                 quant::QuantWeight qw;
                 qw.type = quant::QuantType::Q8_0;
                 qw.in = shape[0];
-                qw.out = shape[1];
+                qw.out = packed_out;
                 qw.bytes = std::move(packed);
                 quant_out->emplace(info.name, std::move(qw));
             }
@@ -1618,17 +1629,17 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const uint8_t *packed_ptr = packed.data();
             quant::QuantWeight qw;
             bool will_pack = false;
-            if (quant_out != nullptr && shape.size() == 2) {
+            if (quant_out != nullptr && (shape.size() == 2 || moe_expert_tensor)) {
                 if (shape[0] % 256 == 0) {
                     // Native Q4_K: raw superblocks go straight to the GPU
                     // repack (kind 6) — ~10% fewer bytes than Q4_1 expansion.
                     qw.type = quant::QuantType::Q4_K;
                     qw.in = shape[0];
-                    qw.out = shape[1];
+                    qw.out = packed_out;
                     qw.bytes = std::move(packed);
                     will_pack = true;
                 } else {
-                    q4_k_to_q41(packed.data(), numel, shape[0], shape[1], qw);
+                    q4_k_to_q41(packed.data(), numel, shape[0], packed_out, qw);
                     will_pack = qw.valid();
                 }
             }
@@ -1651,10 +1662,10 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             quant::QuantWeight qw;
             bool will_pack = false;
             // Native Q5_K: raw superblocks feed the GEMV kernels directly.
-            if (quant_out != nullptr && shape.size() == 2 && shape[0] % 256 == 0) {
+            if (quant_out != nullptr && (shape.size() == 2 || moe_expert_tensor) && shape[0] % 256 == 0) {
                 qw.type = quant::QuantType::Q5_K;
                 qw.in = shape[0];
-                qw.out = shape[1];
+                qw.out = packed_out;
                 qw.bytes = std::move(packed);
                 will_pack = qw.valid();
             }
@@ -1673,8 +1684,36 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             const size_t sb_count = numel / 256;
             std::vector<uint8_t> packed(sb_count * 210);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
-            values.resize(numel);
-            dequantize_q6_k(packed.data(), numel, values.data());
+            bool pack_experts = quant_out != nullptr && moe_expert_tensor &&
+                                shape[0] % 256 == 0 && (shape[0] * shape[1]) % 256 == 0;
+            if (pack_experts) {
+                quant::QuantWeight qw;
+                qw.type = quant::QuantType::Q8_0;
+                qw.in = shape[0];
+                qw.out = packed_out;
+                const size_t expert_numel = shape[0] * shape[1];
+                const size_t expert_input_bytes = (expert_numel / 256) * 210;
+                std::vector<float> expert_values(expert_numel);
+                for (size_t expert = 0; expert < shape[2]; ++expert) {
+                    dequantize_q6_k(packed.data() + expert * expert_input_bytes, expert_numel,
+                                    expert_values.data());
+                    quant::QuantWeight expert_q;
+                    quantize_f32_to_q80(expert_values.data(), shape[0], shape[1], expert_q);
+                    if (!expert_q.valid()) {
+                        pack_experts = false;
+                        break;
+                    }
+                    qw.bytes.insert(qw.bytes.end(), expert_q.bytes.begin(), expert_q.bytes.end());
+                }
+                if (pack_experts && qw.valid()) {
+                    quant_out->emplace(info.name, std::move(qw));
+                }
+            }
+            const bool will_pack = pack_experts;
+            if (need_dense(will_pack)) {
+                values.resize(numel);
+                dequantize_q6_k(packed.data(), numel, values.data());
+            }
             // Q8_0 preserves more of the native Q6_K precision than Q4_1.
             // token_embd is skipped — it only feeds gather + the lm_head
             // fallback, which requantizes from FP32 anyway.
@@ -1870,7 +1909,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
 
         // token_embd/output.weight stay dense: embeddings are gathered every
         // token and the lm_head fallback needs FP32.
-        if (packed_only && quant_out != nullptr && shape.size() == 2 &&
+        if (packed_only && quant_out != nullptr && (shape.size() == 2 || moe_expert_tensor) &&
             quant_out->count(info.name) != 0 && info.name != "token_embd.weight" &&
             info.name != "output.weight") {
             memprof_peak((std::string("skip-packed:") + info.name).c_str());
@@ -2015,6 +2054,31 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
             break;
         }
 
+        if (key == "general.architecture" && type == 8) {
+            std::string arch;
+            if (read_string_kv_value(f, &arch)) {
+                if (arch == "gemma" || arch == "gemma2") {
+                    config.architecture = 1;
+                } else if (arch == "mistral" || arch == "mixtral") {
+                    config.architecture = 2;
+                    if (arch == "mixtral") {
+                        config.architecture = 4;
+                        config.moe_enabled = true;
+                    }
+                } else if (arch.find("moe") != std::string::npos ||
+                           arch.find("expert") != std::string::npos) {
+                    config.architecture = 4;
+                    config.moe_enabled = true;
+                } else if (arch == "phi" || arch == "phi2" || arch == "phi3") {
+                    config.architecture = 3;
+                    config.partial_rotary = true;
+                }
+            } else {
+                return config;
+            }
+            continue;
+        }
+
         // GGUF arch keys are prefixed per-family (llama.*, qwen2.*, qwen3.*,
         // ...). Match on the suffix after the first dot so every arch works.
         const size_t dot = key.find('.');
@@ -2031,7 +2095,6 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
             // Gemma2 GGUF key for attention softcap
             config.attention_softcap = fvalue;
         } else if ((skey == "logit_softcap" || skey == "attention.logit_softcap") && read_float_value(f, type, &fvalue)) {
-            config.attention_softcap = fvalue;
             config.logit_softcap = fvalue;
         } else if (skey == "embedding_scale" && read_float_value(f, type, &fvalue)) {
             config.embedding_scale = fvalue;
@@ -2049,16 +2112,33 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
                 config.n_kv_heads = static_cast<size_t>(value);
             } else if (skey == "feed_forward_length") {
                 config.d_ff = static_cast<size_t>(value);
+            } else if (skey == "expert_feed_forward_length") {
+                config.moe_expert_intermediate_size = static_cast<size_t>(value);
+            } else if (skey == "expert_shared_feed_forward_length") {
+                config.moe_shared_intermediate_size = static_cast<size_t>(value);
             } else if (skey == "context_length") {
                 config.max_seq_len = static_cast<size_t>(value);
             } else if (skey == "sliding_window" || skey == "attention.sliding_window") {
                 config.sliding_window_size = static_cast<size_t>(value);
+            } else if (skey == "expert_count" || skey == "experts_count" || skey == "num_experts") {
+                config.num_experts = static_cast<size_t>(value);
+                config.moe_enabled = config.num_experts > 0;
+            } else if (skey == "expert_used_count" || skey == "experts_per_token" ||
+                       skey == "num_experts_per_tok") {
+                config.top_k = static_cast<size_t>(value);
             }
         } else {
             if (!skip_gguf_value(f, type)) {
                 break;
             }
         }
+    }
+
+    if (config.architecture == 1 && config.embedding_scale == 1.0f) {
+        config.embedding_scale = std::sqrt(static_cast<float>(config.d_model));
+    }
+    if (config.architecture == 4 && config.moe_enabled && config.top_k == 0) {
+        config.top_k = 2;
     }
 
     return config;
@@ -2184,6 +2264,8 @@ GGUFTokenizerData load_gguf_tokenizer(const std::string &path)
         // ---- tokenizer.ggml.model (string: "llama", "gpt2", …) ----
         else if (key == "tokenizer.ggml.model" && type == 8) {
             read_string_kv_value(f, &out.tokenizer_model);
+        } else if (key == "tokenizer.chat_template" && type == 8) {
+            read_string_kv_value(f, &out.chat_template);
         } else {
             if (!skip_gguf_value(f, type)) {
                 break;

@@ -256,9 +256,9 @@ TEST(ServerTest, UserParamAndOpenAIErrorShape)
     EXPECT_EQ(err_user["error"]["param"], "user");
     EXPECT_TRUE(err_user["error"].contains("code"));
 
-    // n>1 -> 400 with param "n"; missing input -> param "messages".
+    // Invalid n (<= 0 or > 16) -> 400 with param "n"; missing input -> param "messages".
     nlohmann::json bad_n = ok_body;
-    bad_n["n"] = 2;
+    bad_n["n"] = 0;
     auto res_n = client.Post("/v1/chat/completions", bad_n.dump(), "application/json");
     ASSERT_TRUE(res_n);
     EXPECT_EQ(res_n->status, 400);
@@ -588,7 +588,7 @@ bool ws_test_read_full(ws_fd_t fd, char *dst, size_t len)
 }
 
 // Returns connected+handshaken fd or kWsBad.
-ws_fd_t ws_test_connect(int port)
+ws_fd_t ws_test_connect(int port, const std::string &extra_headers = "")
 {
     ws_fd_t fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd == kWsBad) {
@@ -604,7 +604,8 @@ ws_fd_t ws_test_connect(int port)
     }
     const std::string hs = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
                            "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                           "Sec-WebSocket-Version: 13\r\n\r\n";
+                           "Sec-WebSocket-Version: 13\r\n" +
+                           extra_headers + "\r\n";
     if (ws_test_send(fd, hs.data(), hs.size()) != static_cast<int>(hs.size())) {
         ws_test_close(fd);
         return kWsBad;
@@ -1294,3 +1295,226 @@ TEST(ServerTest, RagChatCompletionInjection)
     server_thread.join();
 }
 #endif
+
+TEST(ServerTest, ApiKeyAuthHttpAndWs)
+{
+    const int port = find_free_port();
+    const int ws_port = find_free_port();
+    ASSERT_GT(port, 0);
+    ASSERT_GT(ws_port, 0);
+
+    serius::model::LLamaConfig config;
+    config.vocab_size = 100;
+    config.hidden_size = 64;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 4;
+    config.intermediate_size = 128;
+    config.num_hidden_layers = 1;
+    config.max_position_embeddings = 64;
+
+    serius::server::ServerConfig cfg;
+    cfg.port = static_cast<uint16_t>(port);
+    cfg.ws_port = static_cast<uint16_t>(ws_port);
+    cfg.api_keys = {"sk-test-alpha", "sk-test-beta"};
+
+    serius::server::Server server(cfg);
+    server.set_model_name("llama-auth");
+    server.set_llama_model(std::make_unique<serius::model::LLaMAModel>(config),
+                           std::make_unique<serius::BPETokenizer>());
+
+    std::thread server_thread([&] { server.run(); });
+    httplib::Client client("127.0.0.1", port);
+    wait_for_server(client);
+
+    // /health and /metrics remain accessible without API key for probes.
+    auto r_health = client.Get("/health");
+    ASSERT_TRUE(r_health);
+    EXPECT_EQ(r_health->status, 200);
+
+    // Unauthenticated /v1/* requests -> 401 OpenAI authentication_error.
+    auto r_no_key = client.Get("/v1/models");
+    ASSERT_TRUE(r_no_key);
+    EXPECT_EQ(r_no_key->status, 401);
+    EXPECT_EQ(nlohmann::json::parse(r_no_key->body)["error"]["code"], "invalid_api_key");
+
+    const nlohmann::json chat_body = {{"model", "llama-auth"},
+                                      {"messages", {{{"role", "user"}, {"content", "Hi"}}}},
+                                      {"max_tokens", 2}};
+    auto r_bad_key = client.Post("/v1/chat/completions", {{"Authorization", "Bearer wrong"}},
+                                 chat_body.dump(), "application/json");
+    ASSERT_TRUE(r_bad_key);
+    EXPECT_EQ(r_bad_key->status, 401);
+
+    // Valid Bearer token -> 200.
+    auto r_bearer = client.Post("/v1/chat/completions", {{"Authorization", "Bearer sk-test-alpha"}},
+                                chat_body.dump(), "application/json");
+    ASSERT_TRUE(r_bearer);
+    EXPECT_EQ(r_bearer->status, 200);
+
+    // Valid X-API-Key header -> 200.
+    auto r_xkey = client.Get("/v1/models", httplib::Headers{{"X-API-Key", "sk-test-beta"}});
+    ASSERT_TRUE(r_xkey);
+    EXPECT_EQ(r_xkey->status, 200);
+
+    // WebSocket upgrade without key must fail; with valid Bearer key must succeed.
+    // Wait briefly for ws listener socket bind.
+    ws_fd_t bad_ws = kWsBad;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        bad_ws = ws_test_connect(ws_port);
+        if (bad_ws == kWsBad) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        } else {
+            break;
+        }
+    }
+    if (bad_ws != kWsBad) {
+        ws_test_close(bad_ws);
+        FAIL() << "Unauthorized WS handshake unexpectedly succeeded";
+    }
+
+    ws_fd_t ok_ws = kWsBad;
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        ok_ws = ws_test_connect(ws_port, "Authorization: Bearer sk-test-alpha\r\n");
+        if (ok_ws != kWsBad) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_NE(ok_ws, kWsBad);
+    ASSERT_TRUE(ws_test_send_text(ok_ws, chat_body.dump()));
+    std::string ws_payload;
+    bool got_done = false;
+    for (int f = 0; f < 32; ++f) {
+        std::string frame;
+        const int op = ws_test_recv_frame(ok_ws, frame);
+        if (op <= 0) break;
+        ws_payload += frame;
+        if (ws_payload.find("[DONE]") != std::string::npos) {
+            got_done = true;
+            break;
+        }
+    }
+    ws_test_close(ok_ws);
+    EXPECT_TRUE(got_done);
+
+    server.stop();
+    server_thread.join();
+}
+
+TEST(ServerTest, RateLimitTokenBucket)
+{
+    const int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::server::ServerConfig cfg;
+    cfg.port = static_cast<uint16_t>(port);
+    cfg.rate_limit_rps = 1.0;
+    cfg.rate_limit_burst = 2;
+
+    serius::server::Server server(cfg);
+    std::thread server_thread([&] { server.run(); });
+    httplib::Client client("127.0.0.1", port);
+    wait_for_server(client);
+
+    auto r1 = client.Get("/v1/models");
+    ASSERT_TRUE(r1);
+    EXPECT_EQ(r1->status, 200);
+    EXPECT_EQ(r1->get_header_value("X-RateLimit-Limit"), "2");
+
+    auto r2 = client.Get("/v1/models");
+    ASSERT_TRUE(r2);
+    EXPECT_EQ(r2->status, 200);
+
+    auto r3 = client.Get("/v1/models");
+    ASSERT_TRUE(r3);
+    EXPECT_EQ(r3->status, 429);
+    EXPECT_FALSE(r3->get_header_value("Retry-After").empty());
+    EXPECT_EQ(nlohmann::json::parse(r3->body)["error"]["code"], "rate_limit_exceeded");
+
+    // Prometheus metrics reflect rate-limited rejections.
+    auto r_metrics = client.Get("/metrics");
+    ASSERT_TRUE(r_metrics);
+    EXPECT_EQ(r_metrics->status, 200);
+    EXPECT_NE(r_metrics->body.find("llm_requests_rate_limited_total 1"), std::string::npos);
+
+    server.stop();
+    server_thread.join();
+}
+
+TEST(ServerTest, MultiChoiceCompletionsAndStreaming)
+{
+    const int port = find_free_port();
+    ASSERT_GT(port, 0);
+
+    serius::model::LLamaConfig config;
+    config.vocab_size = 100;
+    config.hidden_size = 64;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 4;
+    config.intermediate_size = 128;
+    config.num_hidden_layers = 1;
+    config.max_position_embeddings = 64;
+
+    serius::server::ServerConfig cfg;
+    cfg.port = static_cast<uint16_t>(port);
+    cfg.max_batch = 4;  // also exercises batched multi-choice scheduling
+
+    serius::server::Server server(cfg);
+    server.set_model_name("llama-n");
+    server.set_llama_model(std::make_unique<serius::model::LLaMAModel>(config),
+                           std::make_unique<serius::BPETokenizer>());
+
+    std::thread server_thread([&] { server.run(); });
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(30);
+    wait_for_server(client);
+
+    // 1) Chat completions n=3 non-stream
+    nlohmann::json chat_req = {{"model", "llama-n"},
+                               {"messages", {{{"role", "user"}, {"content", "Hello"}}}},
+                               {"max_tokens", 3},
+                               {"temperature", 0.8},
+                               {"seed", 42},
+                               {"n", 3}};
+    auto r_chat = client.Post("/v1/chat/completions", chat_req.dump(), "application/json");
+    ASSERT_TRUE(r_chat);
+    ASSERT_EQ(r_chat->status, 200) << r_chat->body;
+    auto j_chat = nlohmann::json::parse(r_chat->body);
+    ASSERT_EQ(j_chat["choices"].size(), 3u);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(j_chat["choices"][i]["index"], i);
+        EXPECT_EQ(j_chat["choices"][i]["message"]["role"], "assistant");
+    }
+    EXPECT_GT(j_chat["usage"]["completion_tokens"].get<size_t>(), 0u);
+    EXPECT_EQ(j_chat["usage"]["total_tokens"].get<size_t>(),
+              j_chat["usage"]["prompt_tokens"].get<size_t>() + j_chat["usage"]["completion_tokens"].get<size_t>());
+
+    // 2) Legacy text completions n=2 non-stream
+    nlohmann::json cmpl_req = {{"model", "llama-n"},
+                               {"prompt", "Once upon a time"},
+                               {"max_tokens", 3},
+                               {"n", 2}};
+    auto r_cmpl = client.Post("/v1/completions", cmpl_req.dump(), "application/json");
+    ASSERT_TRUE(r_cmpl);
+    ASSERT_EQ(r_cmpl->status, 200) << r_cmpl->body;
+    auto j_cmpl = nlohmann::json::parse(r_cmpl->body);
+    ASSERT_EQ(j_cmpl["choices"].size(), 2u);
+    EXPECT_EQ(j_cmpl["choices"][0]["index"], 0);
+    EXPECT_EQ(j_cmpl["choices"][1]["index"], 1);
+
+    // 3) Chat completions n=2 streaming with include_usage
+    nlohmann::json stream_req = {{"model", "llama-n"},
+                                 {"messages", {{{"role", "user"}, {"content", "Stream"}}}},
+                                 {"max_tokens", 3},
+                                 {"n", 2},
+                                 {"stream", true},
+                                 {"stream_options", {{"include_usage", true}}}};
+    auto r_stream = client.Post("/v1/chat/completions", stream_req.dump(), "application/json");
+    ASSERT_TRUE(r_stream);
+    ASSERT_EQ(r_stream->status, 200);
+    EXPECT_NE(r_stream->body.find("\"index\":0"), std::string::npos) << r_stream->body;
+    EXPECT_NE(r_stream->body.find("\"index\":1"), std::string::npos) << r_stream->body;
+    EXPECT_NE(r_stream->body.find("\"usage\""), std::string::npos) << r_stream->body;
+    EXPECT_NE(r_stream->body.find("[DONE]"), std::string::npos) << r_stream->body;
+
+    server.stop();
+    server_thread.join();
+}

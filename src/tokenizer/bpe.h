@@ -42,6 +42,7 @@ class BPETokenizer
 
     bool is_gpt2_byte_level() const { return is_gpt2_byte_level_; }
     const std::vector<std::string> &special_tokens() const { return special_tokens_; }
+    const std::string &chat_template() const { return chat_template_; }
 
     // Logic to save/load (optional but recommended for later)
     void save(const std::string &path) const;
@@ -56,6 +57,7 @@ class BPETokenizer
    private:
     Vocab vocab_;
     std::vector<std::string> special_tokens_;
+    std::string chat_template_;
     bool is_gpt2_byte_level_ = false;
     bool is_sentencepiece_ = false;
     TokenId bos_id_ = BOS_ID;

@@ -1239,9 +1239,9 @@ float ref_q5k_dot(const uint8_t *row, size_t in, const float *x)
 }
 
 // Deterministic pseudo-random bytes for packed blocks.
-std::vector<uint8_t> make_packed(size_t total, uint32_t seed)
+quant::QuantBytes make_packed(size_t total, uint32_t seed)
 {
-    std::vector<uint8_t> v(total);
+    quant::QuantBytes v(total);
     uint32_t s = seed;
     for (auto &b : v) {
         s = s * 1664525u + 1013904223u;

@@ -446,6 +446,14 @@ LoadedModel Server::load_llama_gguf(const std::string &gguf_path)
         config.attention_softcap = mc.attention_softcap;
         config.logit_softcap = mc.logit_softcap;
         config.embedding_scale = mc.embedding_scale;
+        config.moe_enabled = mc.moe_enabled;
+        config.num_experts = mc.num_experts;
+        config.moe_top_k = mc.top_k;
+        config.moe_expert_intermediate_size = mc.moe_expert_intermediate_size;
+        config.moe_shared_intermediate_size = mc.moe_shared_intermediate_size;
+        config.moe_enabled = mc.moe_enabled;
+        config.num_experts = mc.num_experts;
+        config.moe_top_k = mc.top_k;
         if (tokenizer->vocab_size() > 0) {
             config.vocab_size = tokenizer->vocab_size();
         }
@@ -460,10 +468,18 @@ LoadedModel Server::load_llama_gguf(const std::string &gguf_path)
         const std::string arch = io::gguf_architecture(gguf_path);
         if (arch == "gemma" || arch == "gemma2") {
             config.architecture = model::ModelArchitecture::kGemma;
-        } else if (arch == "mistral" || arch == "mixtral") {
+        } else if (arch == "mixtral") {
+            config.architecture = model::ModelArchitecture::kMoE;
+        } else if (arch == "mistral") {
             config.architecture = model::ModelArchitecture::kMistral;
         } else if (arch == "phi" || arch == "phi2" || arch == "phi3") {
             config.architecture = model::ModelArchitecture::kPhi;
+        } else if (arch.find("moe") != std::string::npos ||
+                   arch.find("expert") != std::string::npos) {
+            config.architecture = model::ModelArchitecture::kMoE;
+        } else if (arch.find("moe") != std::string::npos ||
+                   arch.find("expert") != std::string::npos) {
+            config.architecture = model::ModelArchitecture::kMoE;
         } else {
             config.architecture = model::ModelArchitecture::kLlama;
         }
@@ -671,15 +687,25 @@ LoadedModel Server::load_llama_dir(const std::string &model_dir_or_config)
             config.attention_softcap = mc.attention_softcap;
             config.logit_softcap = mc.logit_softcap;
             config.embedding_scale = mc.embedding_scale;
+            config.moe_enabled = mc.moe_enabled;
+            config.num_experts = mc.num_experts;
+            config.moe_top_k = mc.top_k;
+            config.moe_expert_intermediate_size = mc.moe_expert_intermediate_size;
+            config.moe_shared_intermediate_size = mc.moe_shared_intermediate_size;
             // Detect architecture from GGUF metadata so LLaMABlock::forward can
             // branch on Gemma/Mistral/Phi vs the default LLaMA path.
             const std::string arch = io::gguf_architecture(dir_gguf);
             if (arch == "gemma" || arch == "gemma2") {
                 config.architecture = model::ModelArchitecture::kGemma;
-            } else if (arch == "mistral" || arch == "mixtral") {
+            } else if (arch == "mixtral") {
+                config.architecture = model::ModelArchitecture::kMoE;
+            } else if (arch == "mistral") {
                 config.architecture = model::ModelArchitecture::kMistral;
             } else if (arch == "phi" || arch == "phi2" || arch == "phi3") {
                 config.architecture = model::ModelArchitecture::kPhi;
+            } else if (arch == "mixtral" || arch.find("moe") != std::string::npos ||
+                       arch.find("expert") != std::string::npos) {
+                config.architecture = model::ModelArchitecture::kMoE;
             } else {
                 config.architecture = model::ModelArchitecture::kLlama;
             }

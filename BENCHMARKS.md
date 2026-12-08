@@ -139,6 +139,43 @@ Laptop 6 GiB. Serius = build `build-ninja` Release CUDA.
   il gap residuo è nel prefill (batched GEMM CUDA di llama.cpp è più
   maturo) e soprattutto nella **CPU** (0.26x: i kernel quantized GEMV CPU
   di llama.cpp sono molto più ottimizzati).
+- Decode CPU: loop persistente stile ggml (`SERIUS_SPINPOOL=1`,
+  `src/common/spin_pool.*`) re-misurato 2026-12-06 su Qwen2.5-0.5B Q4_K_M
+  `--gpu cpu` → **parità** (~39.3 vs ~39.5 tok/s OMP). Default resta OMP;
+  vedi `todo/fase73e_ggml_persistent_loop.md`.
 - Misure `serius bench` con prompt lungo includono contesto >600 token;
   llama-bench `tg128` usa contesto più corto — confronto indicative,
   non perfetto.
+
+## Serving: continuous batching — MISURATO (2026-12-06)
+
+`serius serve` su SmolLM2-135M-Instruct Q4_0 (RTX 3060 Laptop, full GPU
+offload), 8 richieste `/v1/chat/completions` concorrenti, prompt distinti,
+64 token ciascuna, temperature 0. **Nota**: misure fatte con un soak test
+utente attivo sulla stessa GPU — valori compressi, confronto relativo valido.
+
+| Config | Singola req | 8 req aggregate | Per-request |
+|--------|------------|-----------------|-------------|
+| `--max-batch 1` (CUDA graph, seriale) | ~295 tok/s | ~382 tok/s | 0.15-1.33s (head-of-line) |
+| `--max-batch 8` (fused M×1) | ~61 tok/s | ~405-640 tok/s | tutte ~0.8-1.0s (fair) |
+| `--max-batch 8` + `SERIUS_NO_BATCH_GEMV=1` (eager per-slot) | — | ~63-66 tok/s | 8.1s (serializzato) |
+
+**Post-fix 2026-12-06** (decode_batch instrada m==1 al path singolo con
+CUDA graph; scheduler non disabilita più i graph, gate `>=2 scheduler`
+in `graphs_disabled()` per il multi-modello):
+
+| Config | Singola req | 8 req aggregate |
+|--------|------------|-----------------|
+| `--max-batch 8` | **~332-392 tok/s** (era ~57-61) | ~465 tok/s |
+
+Conclusioni:
+- Il fused batched decode M×1 è attivo ed è ~8-10x più veloce del fallback
+  eager per-slot (che serializza le slot).
+- A 8 concorrenti il batching dà ~1.1-1.7x di throughput aggregato vs il
+  path graph seriale, con fairness perfetta.
+- ~~**Trade-off**: con scheduler attivo anche M=1 perde i CUDA graph~~ —
+  **RISOLTO 2026-12-06**: `llama_decode_batch` instrada m==1 a
+  `llama_forward_single_token` (CUDA graph); `gen_scheduler` non
+  disabilita più i graph globalmente — `graphs_disabled()` li spegne solo
+  con `>=2` scheduler attivi (protezione multi-modello) o
+  `SERIUS_NO_GRAPH=1`.

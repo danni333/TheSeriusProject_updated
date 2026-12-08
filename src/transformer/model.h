@@ -44,17 +44,18 @@ struct ModelConfig
 
     // Architecture family (parsed from GGUF general.architecture).
     // Mirrors serius::model::ModelArchitecture in llama_model.h.
-    int architecture = 0;          // 0=kLlama, 1=kGemma, 2=kMistral, 3=kPhi
+    int architecture = 0;          // 0=kLlama, 1=kGemma, 2=kMistral, 3=kPhi, 4=kMoE
     size_t sliding_window_size = 0;   // 0 = full context attention
     float attention_softcap = 0.0f;   // 0 = disabled (Gemma ~30.0)
     float logit_softcap = 0.0f;       // 0 = disabled (Gemma ~30.0)
     float embedding_scale = 1.0f;     // Gemma scales embeddings by sqrt(d_model)
     bool partial_rotary = false;      // Phi: RoPE only on a subset of dims
     bool layernorm = false;           // true -> LayerNorm (with beta) vs RMSNorm
-
     bool moe_enabled = false;
     size_t num_experts = 0;
     size_t top_k = 0;
+    size_t moe_expert_intermediate_size = 0;
+    size_t moe_shared_intermediate_size = 0;
     size_t shared_experts = 1;
     float load_balance_alpha = 0.01f;
     bool load_balance = true;

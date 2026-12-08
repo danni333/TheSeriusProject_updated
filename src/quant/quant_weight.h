@@ -3,12 +3,54 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <new>
+#include <stdexcept>
 #include <vector>
 
 #include "conversions.h"
 
 namespace serius {
 namespace quant {
+
+/// STL allocator returning `Align`-byte aligned storage. std::vector's
+/// default allocator only guarantees __STDCPP_DEFAULT_NEW_ALIGNMENT__
+/// (16B on MSVC x64); GEMV kernels stream packed rows and keep every row
+/// on a cache-line boundary when the base is 64B-aligned and row_bytes
+/// is a multiple of 64 (e.g. Q8_0/Q4_K with K=2048). See
+/// todo/fase73g_kernel_port.md (ipotesi 3).
+template <typename T, size_t Align>
+struct AlignedAllocator
+{
+    using value_type = T;
+
+    AlignedAllocator() = default;
+    template <typename U>
+    constexpr AlignedAllocator(const AlignedAllocator<U, Align> &) noexcept
+    {
+    }
+
+    T *allocate(size_t n)
+    {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
+        return static_cast<T *>(::operator new(n * sizeof(T), std::align_val_t(Align)));
+    }
+    void deallocate(T *p, size_t) { ::operator delete(p, std::align_val_t(Align)); }
+
+    template <typename U>
+    struct rebind
+    {
+        using other = AlignedAllocator<U, Align>;
+    };
+
+    bool operator==(const AlignedAllocator &) const { return true; }
+    bool operator!=(const AlignedAllocator &) const { return false; }
+};
+
+/// Byte storage for packed weights, 64B-aligned.
+using QuantBytes = std::vector<uint8_t, AlignedAllocator<uint8_t, 64>>;
 
 /// Quantization formats supported by the on-the-fly GEMV decode kernels.
 /// Values mirror ggml/GGUF type ids where applicable.
@@ -33,7 +75,7 @@ struct QuantWeight
     QuantType type = QuantType::UNSUPPORTED;
     size_t in = 0;               ///< inner dim K (features per output row)
     size_t out = 0;              ///< outer dim N (number of output rows)
-    std::vector<uint8_t> bytes;  ///< packed rows, row-major [out][row_bytes]
+    QuantBytes bytes;  ///< packed rows, row-major [out][row_bytes], 64B-aligned
 
     /// Optional device copy of `bytes` for CUDA decode kernels. Owned by the
     /// process; populated by the chat CLI when GPU inference is enabled.

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -73,54 +74,82 @@ PerplexityResult evaluate_ids(const model::LLaMAModel &model,
 
     double sum_nll = 0.0;
     size_t scored = 0;
-    size_t pos = 0;                 // next unconsumed stream token
-    std::vector<int> prefix;        // carry-over context (unscored), <= context-1
     bool done = false;
 
-    while (pos < ids.size() && !done) {
-        const size_t prefix_len = prefix.size();
-        const size_t body_cap = context - prefix_len;  // >= 1 by construction
-        const size_t body_len = std::min(body_cap, ids.size() - pos);
+    auto score_token = [&](size_t stream_idx, const float *row) {
+        if (!scorable[stream_idx]) {
+            return;
+        }
+        if (opts.max_tokens > 0 && scored >= opts.max_tokens) {
+            done = true;
+            return;
+        }
+        const float lp = token_logprob(row, vocab, feed[stream_idx]);
+        sum_nll += -static_cast<double>(lp);
+        ++scored;
+        if (scored % 128 == 0) {
+            const double el = std::chrono::duration<double>(Clock::now() - t0).count();
+            const double run_ppl = std::exp(sum_nll / static_cast<double>(scored));
+            std::fprintf(stderr, "[ppl] scored=%zu/%zu ppl=%.3f elapsed=%.0fs\n",
+                         scored, ids.size(), run_ppl, el);
+        }
+    };
 
-        // input = prefix + body
-        const size_t L = prefix_len + body_len;
-        std::vector<int> input;
-        input.reserve(L);
-        input.insert(input.end(), prefix.begin(), prefix.end());
-        input.insert(input.end(), feed.begin() + static_cast<std::ptrdiff_t>(pos),
-                     feed.begin() + static_cast<std::ptrdiff_t>(pos + body_len));
-
-        // Stream index of input[j] is pos - prefix_len + j for j >= prefix_len.
+    if (ids.size() <= max_ctx) {
+        // Fast path: the whole text fits in one KV cache — a single
+        // sequential pass with absolute positions, one forward per token.
         infer::KVCache cache;
-        for (size_t k = 0; k + 1 < L && !done; ++k) {
+        if (ids.size() > 1) {
+            ++result.chunks;
+        }
+        for (size_t k = 0; k + 1 < ids.size() && !done; ++k) {
             core::Tensor logits = infer::llama_forward_single_token(
-                model, input[k], k, &cache);
+                model, feed[k], static_cast<int64_t>(k), &cache);
             if (logits.size() < vocab) {
                 continue;
             }
-            const size_t target_j = k + 1;
-            if (target_j < prefix_len) {
-                continue;  // target is a prefix (context) token — not scored
-            }
-            const size_t stream_idx = pos - prefix_len + target_j;
-            if (!scorable[stream_idx]) {
-                continue;
-            }
-            if (opts.max_tokens > 0 && scored >= opts.max_tokens) {
-                done = true;
-                break;
-            }
-            const float *row = logits.data() + (logits.size() - vocab);
-            const float lp = token_logprob(row, vocab, feed[stream_idx]);
-            sum_nll += -static_cast<double>(lp);
-            ++scored;
+            score_token(k + 1, logits.data() + (logits.size() - vocab));
         }
+    } else {
+        // Chunked sliding window for corpora larger than the KV cache.
+        // Each chunk feeds `context` tokens: a prefix of up to
+        // `context - stride` carry-over tokens plus `stride` new body
+        // tokens, and scores every body token.
+        const size_t stride = std::max<size_t>(1, context / 2);
+        const size_t prefix_cap = context - stride;
+        size_t pos = 0;             // next unconsumed stream token
+        std::vector<int> prefix;    // carry-over context (unscored)
+        while (pos < ids.size() && !done) {
+            const size_t prefix_len = std::min(prefix.size(), prefix_cap);
+            const size_t body_len =
+                std::min(context - prefix_len, ids.size() - pos);
+            const size_t L = prefix_len + body_len;
 
-        // Carry-over: last context-1 tokens of the input become next prefix.
-        const size_t keep = std::min(context - 1, L);
-        prefix.assign(input.end() - static_cast<std::ptrdiff_t>(keep), input.end());
-        pos += body_len;
-        ++result.chunks;
+            std::vector<int> input;
+            input.reserve(L);
+            input.insert(input.end(), prefix.end() - static_cast<std::ptrdiff_t>(prefix_len),
+                         prefix.end());
+            input.insert(input.end(), feed.begin() + static_cast<std::ptrdiff_t>(pos),
+                         feed.begin() + static_cast<std::ptrdiff_t>(pos + body_len));
+
+            // input[j] is a body token iff j >= prefix_len; its stream
+            // index is pos + (j - prefix_len).
+            infer::KVCache cache;
+            for (size_t k = 0; k + 1 < L && !done; ++k) {
+                core::Tensor logits = infer::llama_forward_single_token(
+                    model, input[k], static_cast<int64_t>(k), &cache);
+                if (logits.size() < vocab || k + 1 < prefix_len) {
+                    continue;
+                }
+                score_token(pos + (k + 1 - prefix_len),
+                            logits.data() + (logits.size() - vocab));
+            }
+
+            const size_t keep = std::min(prefix_cap, L);
+            prefix.assign(input.end() - static_cast<std::ptrdiff_t>(keep), input.end());
+            pos += body_len;
+            ++result.chunks;
+        }
     }
 
     result.total_tokens = ids.size();

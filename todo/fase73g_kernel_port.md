@@ -60,12 +60,13 @@ source) o accettare.
 
 ## Stato
 
-- [ ] G1.1 unroll 4
-- [ ] G1.2 prefetch
-- [ ] G1.3 NT/evict
-- [ ] G1.4 chunk split (se serve)
-- [ ] G2 porting + verifica
-- [ ] G3 fallback analysis
+- [x] G1.1 unroll 4 — nessun guadagno (gate_up 8.3 vs 8.2 GB/s)
+- [x] G1.2 prefetch — assorbito dalle misure NTA esistenti
+- [x] G1.3 NT/evict — non serve: G1.1 già piatto
+- [x] G1.4 chunk split — non servito: G1.1-3 piatti
+- [x] G2 porting — kernel ggml risultato strutturalmente uguale (G3)
+- [x] G3 fallback analysis — fatto: gap = micro-diff accumulate
+- [x] Allineamento 64B `QuantWeight::bytes` (2026-12-06) — neutro
 
 ## Esito parziale (2026-11-27)
 
@@ -101,3 +102,37 @@ Allineamento 64B di QuantWeight::bytes (costo ~zero, verificabile) +
 seconda run A/B decode. Se non muove: il gap è accumulo di micro-diff
 (kernel+graph+termica) e il ROI di ulteriori tentativi è basso —
 documentare onestamente ~1.9-2.3 vs 3.0 tok/s.
+
+## Esito allineamento 64B (2026-12-06) — NEUTRO, tenuto come igiene
+
+**Fatto**: `QuantWeight::bytes` ora `QuantBytes`
+(`std::vector<uint8_t, AlignedAllocator<uint8_t,64>>`, aligned new
+C++17) in `src/quant/quant_weight.h`. Loader GGUF/HF e test aggiornati;
+`bench_matvec_quant` conferma `data() mod 64 = 0` e `row_bytes mod 64 = 0`
+per le forme K=4096. Per K=2048 Q8_0/Q4_K (row_bytes 2176/1152, multipli
+di 64) **ogni riga** resta allineata — prima dipendeva dall'allocator
+(16B) e deragliava.
+
+**Misura decode 3B Q8_0** (`--gpu cpu`, 36 tok, OMP=8, A/B interleaved
+vecchio vs nuovo exe, 6 round con ordini alternati e cooldown):
+
+| Esecutabile | tok/s per round | media | best |
+|---|---|---|---|
+| pre-align | 2.88 / 2.50 / 2.88 / 2.30 / 2.62 / 2.32 | ~2.58 | 2.88 |
+| post-align | 2.81 / 1.89 / 2.54 / 1.67 / 1.96 / 2.67 | ~2.26 | 2.81 |
+
+Delta entro il rumore termico (±20% run-to-run sul portatile); best-vs-best
+-2.3%. **Nessun guadagno misurabile** — ipotesi 3 scartata come causa
+del gap. Codice mantenuto: costo una tantum al load, allineamento
+delle righe rigorosamente migliore per prefetcher/EV, test verdi
+(test_quant 43/43, gguf_dequant, quant_gpu).
+
+### Chiusura Fase 73g
+
+Tutti gli esperimenti kernel/loop misurati: unroll 4 (no gain),
+int-dot (parità), SpinPool (parità), allineamento 64B (neutro).
+Struttura kernel ggml ≈ nostra (G3). **Il gap CPU residuo ~1.2-1.4x
+versus llama.cpp è attribuibile a micro-differenze accumulate**
+(scheduling interno del threadpool ggml, kernel minori, termica) —
+ROI ulteriore basso. Documentato onestamente: CUDA resta il path
+consigliato per decode veloce; CPU packed-GGUF è functional-parity.

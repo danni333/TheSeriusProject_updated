@@ -117,6 +117,29 @@ bool json_output_valid(const std::string &text, bool require_object);
 /// Prompt suffix asking the model to correct a non-JSON previous answer.
 std::string json_retry_suffix(bool chatml);
 
+struct CompletionBatchSpec
+{
+    std::string prompt;
+    std::string fallback_prompt;
+    std::string requested_model;
+    std::string req_id;
+    size_t max_new = 0;
+    float temp = 0.7f;
+    int top_k = 40;
+    float top_p = 0.9f;
+    uint64_t seed = 0;
+    std::vector<std::string> stop;
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    int top_logprobs = -1;
+    bool prepend_bos = true;
+    bool is_chatml = false;
+    bool include_usage = false;
+    uint64_t timeout_ms = 0;
+    int n_choices = 1;
+    ResponseFormat response_format;
+};
+
 /// Incremental SSE formatter for chat.completion.chunk streams: owns the
 /// stop-sequence holdback, UTF-8 emit buffering and per-token logprob
 /// alignment that used to live inside stream_llama. Shared by the
@@ -126,7 +149,7 @@ class ChatSseFormatter
 {
    public:
     ChatSseFormatter(std::string req_id, std::string model_name, std::vector<std::string> stop, bool include_usage,
-                     bool want_logprobs);
+                     bool want_logprobs, int choice_index = 0, bool emit_done = true);
 
     /// The opening role-assistant chunk.
     std::string intro() const;
@@ -156,6 +179,8 @@ class ChatSseFormatter
     size_t holdback_ = 0;
     bool include_usage_ = false;
     bool want_logprobs_ = false;
+    int choice_index_ = 0;
+    bool emit_done_ = true;
     std::string pending_;
     std::deque<std::pair<std::string, TokenLogprob>> lp_pending_;
     size_t completion_tokens_ = 0;
@@ -174,7 +199,9 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
                   const std::string &req_id, const std::string &model_name, httplib::DataSink &sink,
                   InferenceMetrics *metrics, std::vector<TokenId> *kv_ids = nullptr, bool prepend_bos = true,
                   const std::vector<std::string> &stop = {}, bool include_usage = false, float frequency_penalty = 0.0f,
-                  float presence_penalty = 0.0f, int top_logprobs = -1, const nlohmann::json *json_schema = nullptr);
+                  float presence_penalty = 0.0f, int top_logprobs = -1, const nlohmann::json *json_schema = nullptr,
+                  int choice_index = 0, bool emit_done = true, size_t *out_prompt_tokens = nullptr,
+                  size_t *out_completion_tokens = nullptr);
 
 GenerationResult generate_transformer(const model::TransformerModel &model, BPETokenizer &tokenizer,
                                       const std::string &prompt, size_t max_new_tokens, const infer::Sampler &sampler,

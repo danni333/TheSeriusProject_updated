@@ -155,12 +155,15 @@ int cmd_serve(int argc, char **argv)
     parser.add_flag({"max-batch",
                      "",
                      "Continuous batching: max concurrent generations per model (1 = off; "
-                     "on GPU-resident models decode bypasses CUDA graphs — fused batched "
-                     "kernels apply when eligible, eager per-slot otherwise)",
+                     "single-slot decode keeps the CUDA graph, multi-slot uses fused "
+                     "Mx1 kernels when eligible, eager per-slot otherwise)",
                      true,
                      "1"});
     parser.add_flag({"max-waiting", "", "Continuous batching: max queued waiting requests per model", true, "64"});
     parser.add_flag({"slot-timeout", "", "Per-request generation timeout in ms for batched mode (0 = off)", true, "0"});
+    parser.add_flag({"api-key", "", "Comma-separated API keys protecting /v1/* and WS (or SERIUS_API_KEY env)", true, ""});
+    parser.add_flag({"rate-limit-rps", "", "Max requests/sec per client on /v1/* (0 = disabled)", true, "0"});
+    parser.add_flag({"rate-limit-burst", "", "Burst tokens for rate limiter (0 = ceil(rps))", true, "0"});
     parser.add_flag({"rag", "", "Enable RAG endpoints + 'rag' field in chat completions", false, ""});
     parser.add_flag({"rag-index", "", "RAG index file path", true, "serius_rag.index"});
     parser.add_flag({"rag-embed-model", "", "Embedding model (GGUF/safetensors) for RAG retrieval", true, ""});
@@ -246,6 +249,21 @@ int cmd_serve(int argc, char **argv)
     config.max_batch = static_cast<size_t>(parser.get_int("max-batch", 1));
     config.max_waiting = static_cast<size_t>(std::max(1, parser.get_int("max-waiting", 64)));
     config.slot_timeout_ms = static_cast<uint64_t>(std::max(0, parser.get_int("slot-timeout", 0)));
+    {
+        const std::string keys = parser.get("api-key");
+        size_t pos = 0;
+        while (pos <= keys.size()) {
+            const size_t comma = keys.find(',', pos);
+            std::string k = keys.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            while (!k.empty() && (k.front() == ' ' || k.front() == '\t')) k.erase(k.begin());
+            while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+            if (!k.empty()) config.api_keys.push_back(std::move(k));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+    config.rate_limit_rps = static_cast<double>(std::max(0.0f, parser.get_float("rate-limit-rps", 0.0f)));
+    config.rate_limit_burst = static_cast<size_t>(std::max(0, parser.get_int("rate-limit-burst", 0)));
     config.enable_guardrails = parser.has("guardrails");
     {
         const std::string phrases = parser.get("guardrail-phrases");

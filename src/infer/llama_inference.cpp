@@ -1269,7 +1269,12 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
 {
     const size_t hidden_dim = cfg.hidden_size;
     const size_t tp_size = static_cast<size_t>(topology.tp_size);
-    const size_t intermediate_dim = cfg.intermediate_size / tp_size;
+    const size_t expert_intermediate_size =
+        cfg.moe_expert_intermediate_size > 0 ? cfg.moe_expert_intermediate_size : cfg.intermediate_size;
+    const size_t intermediate_dim = expert_intermediate_size / tp_size;
+    const size_t shared_intermediate_size =
+        cfg.moe_shared_intermediate_size > 0 ? cfg.moe_shared_intermediate_size : cfg.intermediate_size;
+    const size_t shared_intermediate_dim = shared_intermediate_size / tp_size;
     const float rms_norm_eps = cfg.rms_norm_eps;
     const bool prof = prof::enabled();
     const double t_mlp0 = prof ? prof::now() : 0.0;
@@ -1346,6 +1351,283 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
         if (prof) {
             prof::acc().mlp += prof::now() - t_mlp0;
         }
+        return;
+    }
+
+    const bool is_moe = cfg.moe_enabled && cfg.num_experts > 0 &&
+                        cfg.moe_top_k > 0 && cfg.architecture == model::ModelArchitecture::kMoE;
+    const bool packed_moe_valid =
+        block->moe_gate_exps_w.size() == cfg.num_experts &&
+        block->moe_up_exps_w.size() == cfg.num_experts &&
+        block->moe_down_exps_w.size() == cfg.num_experts &&
+        std::all_of(block->moe_gate_exps_w.begin(), block->moe_gate_exps_w.end(),
+                    [](const quant::QuantWeight &w) { return w.valid(); }) &&
+        std::all_of(block->moe_up_exps_w.begin(), block->moe_up_exps_w.end(),
+                    [](const quant::QuantWeight &w) { return w.valid(); }) &&
+        std::all_of(block->moe_down_exps_w.begin(), block->moe_down_exps_w.end(),
+                    [](const quant::QuantWeight &w) { return w.valid(); });
+    const bool has_shared_moe = cfg.moe_shared_intermediate_size > 0;
+    const bool shared_gate_up_quant =
+        (block->gate_up_w.valid() && block->gate_up_w.in == hidden_dim &&
+         block->gate_up_w.out == 2 * shared_intermediate_dim) ||
+        (block->gate_w.valid() && block->gate_w.in == hidden_dim &&
+         block->gate_w.out == shared_intermediate_dim && block->up_w.valid() &&
+         block->up_w.in == hidden_dim && block->up_w.out == shared_intermediate_dim);
+    const bool shared_down_quant =
+        block->down_w.valid() && block->down_w.in == shared_intermediate_dim &&
+        block->down_w.out == hidden_dim;
+    const bool shared_dense_valid =
+        block->gate_proj->data.size() == hidden_dim * shared_intermediate_dim &&
+        block->up_proj->data.size() == hidden_dim * shared_intermediate_dim &&
+        block->down_proj->data.size() == shared_intermediate_dim * hidden_dim;
+    const bool shared_moe_valid =
+        !has_shared_moe ||
+        (block->moe_shared_gate.size() == hidden_dim &&
+         ((shared_gate_up_quant && shared_down_quant) || shared_dense_valid));
+
+    auto add_shared_expert = [&](std::vector<float> &output) {
+        if (!has_shared_moe) {
+            return;
+        }
+        const float *shared_gate = block->moe_shared_gate.data();
+        if (shared_gate_up_quant && shared_down_quant) {
+            std::vector<float> fused(2 * shared_intermediate_dim);
+            std::vector<float> gate_acts(shared_intermediate_dim);
+            std::vector<float> up_acts(shared_intermediate_dim);
+            std::vector<float> shared_out(hidden_dim);
+            for (size_t token = 0; token < seq_len; ++token) {
+                const float *state = normed_states + token * hidden_dim;
+                float gate_logit = 0.0f;
+                for (size_t i = 0; i < hidden_dim; ++i) {
+                    gate_logit += state[i] * shared_gate[i];
+                }
+                if (block->gate_up_w.valid() && block->gate_up_w.in == hidden_dim &&
+                    block->gate_up_w.out == 2 * shared_intermediate_dim) {
+                    core::blas::matvec_q(block->gate_up_w, state, fused.data());
+                    std::copy_n(fused.data(), shared_intermediate_dim, gate_acts.data());
+                    std::copy_n(fused.data() + shared_intermediate_dim, shared_intermediate_dim, up_acts.data());
+                } else {
+                    core::blas::matvec_q(block->gate_w, state, gate_acts.data());
+                    core::blas::matvec_q(block->up_w, state, up_acts.data());
+                }
+                for (size_t i = 0; i < shared_intermediate_dim; ++i) {
+                    gate_acts[i] = (gate_acts[i] / (1.0f + std::exp(-gate_acts[i]))) * up_acts[i];
+                }
+                core::blas::matvec_q(block->down_w, gate_acts.data(), shared_out.data());
+                const float scale = 1.0f / (1.0f + std::exp(-gate_logit));
+                for (size_t i = 0; i < hidden_dim; ++i) {
+                    output[token * hidden_dim + i] += scale * shared_out[i];
+                }
+            }
+            return;
+        }
+
+        thread_local std::vector<float> shared_gate_values, shared_up_values, shared_down_values;
+        shared_gate_values.resize(seq_len * shared_intermediate_dim);
+        shared_up_values.resize(seq_len * shared_intermediate_dim);
+        shared_down_values.resize(seq_len * hidden_dim);
+        Tensor shared_gate_buf(shared_gate_values.data(), {seq_len, shared_intermediate_dim});
+        Tensor shared_up_buf(shared_up_values.data(), {seq_len, shared_intermediate_dim});
+        Tensor shared_down_buf(shared_down_values.data(), {seq_len, hidden_dim});
+        thread_local std::vector<float> dq_scratch, dq_hf;
+        core::blas::matmul(normed_tensor,
+                           proj_dense(block->gate_proj.get(), block->gate_w, hidden_dim, shared_intermediate_dim,
+                                      dq_scratch, dq_hf),
+                           shared_gate_buf);
+        core::blas::matmul(normed_tensor,
+                           proj_dense(block->up_proj.get(), block->up_w, hidden_dim, shared_intermediate_dim,
+                                      dq_scratch, dq_hf),
+                           shared_up_buf);
+        for (size_t i = 0; i < seq_len * shared_intermediate_dim; ++i) {
+            const float gate = shared_gate_values[i];
+            shared_gate_values[i] = (gate / (1.0f + std::exp(-gate))) * shared_up_values[i];
+        }
+        core::blas::matmul(shared_gate_buf,
+                           proj_dense(block->down_proj.get(), block->down_w, shared_intermediate_dim, hidden_dim,
+                                      dq_scratch, dq_hf),
+                           shared_down_buf);
+        for (size_t token = 0; token < seq_len; ++token) {
+            const float *state = normed_states + token * hidden_dim;
+            float gate_logit = 0.0f;
+            for (size_t i = 0; i < hidden_dim; ++i) {
+                gate_logit += state[i] * shared_gate[i];
+            }
+            const float scale = 1.0f / (1.0f + std::exp(-gate_logit));
+            for (size_t i = 0; i < hidden_dim; ++i) {
+                output[token * hidden_dim + i] += scale * shared_down_values[token * hidden_dim + i];
+            }
+        }
+    };
+
+    if (is_moe && packed_moe_valid && shared_moe_valid) {
+        const size_t experts = cfg.num_experts;
+        const size_t top_k = std::min(cfg.moe_top_k, experts);
+        std::vector<float> scores(experts, 0.0f);
+        std::vector<size_t> order(experts);
+        std::vector<float> gate_acts(intermediate_dim);
+        std::vector<float> up_acts(intermediate_dim);
+        std::vector<float> expert_out(hidden_dim);
+        std::vector<float> router_scores(experts);
+        std::vector<float> moe_down(seq_len * hidden_dim, 0.0f);
+        const auto router_shape = block->moe_router_dense.shape();
+        const float *router = block->moe_router_dense.data();
+
+        for (size_t token = 0; token < seq_len; ++token) {
+            const float *state = normed_states + token * hidden_dim;
+            if (block->moe_router_w.valid()) {
+                core::blas::matvec_q(block->moe_router_w, state, router_scores.data());
+                scores = router_scores;
+            } else {
+                for (size_t expert = 0; expert < experts; ++expert) {
+                    float score = 0.0f;
+                    for (size_t k = 0; k < hidden_dim; ++k) {
+                        const size_t index =
+                            router_shape.size() >= 2 && router_shape[0] == experts &&
+                                    router_shape[1] == hidden_dim
+                                ? k * experts + expert
+                                : expert * hidden_dim + k;
+                        score += state[k] * router[index];
+                    }
+                    scores[expert] = score;
+                }
+            }
+
+            for (size_t expert = 0; expert < experts; ++expert) order[expert] = expert;
+            std::sort(order.begin(), order.end(),
+                      [&scores](size_t a, size_t b) { return scores[a] > scores[b]; });
+            const float max_score = scores[order[0]];
+            float denom = 0.0f;
+            for (size_t k = 0; k < top_k; ++k) denom += std::exp(scores[order[k]] - max_score);
+
+            for (size_t k = 0; k < top_k; ++k) {
+                const size_t expert = order[k];
+                core::blas::matvec_q(block->moe_gate_exps_w[expert], state, gate_acts.data());
+                core::blas::matvec_q(block->moe_up_exps_w[expert], state, up_acts.data());
+                for (size_t i = 0; i < intermediate_dim; ++i) {
+                    gate_acts[i] = (gate_acts[i] / (1.0f + std::exp(-gate_acts[i]))) * up_acts[i];
+                }
+                core::blas::matvec_q(block->moe_down_exps_w[expert], gate_acts.data(), expert_out.data());
+                const float weight = std::exp(scores[expert] - max_score) / denom;
+                for (size_t i = 0; i < hidden_dim; ++i) {
+                    moe_down[token * hidden_dim + i] += weight * expert_out[i];
+                }
+            }
+        }
+        add_shared_expert(moe_down);
+        if (topology.is_tensor_parallel()) {
+            topology.tp_comm->all_reduce(moe_down.data(), moe_down.size(), distributed::ReduceOp::Sum);
+        }
+        for (size_t i = 0; i < seq_len * hidden_dim; ++i) hidden_states[i] += moe_down[i];
+        if (prof) prof::acc().mlp += prof::now() - t_mlp0;
+        return;
+    }
+
+    if (is_moe && shared_moe_valid && block->moe_gate_exps_dense.size() > 0 &&
+        block->moe_up_exps_dense.size() > 0 && block->moe_down_exps_dense.size() > 0) {
+        const size_t experts = cfg.num_experts;
+        const size_t top_k = std::min(cfg.moe_top_k, experts);
+        thread_local std::vector<float> moe_down;
+        moe_down.assign(seq_len * hidden_dim, 0.0f);
+
+        const auto router_shape = block->moe_router_dense.shape();
+        const float *router = block->moe_router_dense.data();
+        const float *gate = block->moe_gate_exps_dense.data();
+        const float *up = block->moe_up_exps_dense.data();
+        const float *down = block->moe_down_exps_dense.data();
+        const auto &gate_shape = block->moe_gate_exps_dense.shape();
+        const auto &down_shape = block->moe_down_exps_dense.shape();
+
+        auto gate_value = [&](size_t expert, size_t in, size_t inter_idx) -> float {
+            if (gate_shape.size() == 3) {
+                if (gate_shape[0] == experts && gate_shape[1] == intermediate_dim &&
+                    gate_shape[2] == hidden_dim)
+                    return gate[(expert * intermediate_dim + inter_idx) * hidden_dim + in];
+                if (gate_shape[0] == experts && gate_shape[1] == hidden_dim &&
+                    gate_shape[2] == intermediate_dim)
+                    return gate[(expert * hidden_dim + in) * intermediate_dim + inter_idx];
+            }
+            return gate[(expert * intermediate_dim + inter_idx) * hidden_dim + in];
+        };
+        auto up_value = [&](size_t expert, size_t in, size_t inter_idx) -> float {
+            if (block->moe_up_exps_dense.shape().size() == 3) {
+                const auto &s = block->moe_up_exps_dense.shape();
+                const float *u = up;
+                if (s[0] == experts && s[1] == intermediate_dim && s[2] == hidden_dim)
+                    return u[(expert * intermediate_dim + inter_idx) * hidden_dim + in];
+                if (s[0] == experts && s[1] == hidden_dim && s[2] == intermediate_dim)
+                    return u[(expert * hidden_dim + in) * intermediate_dim + inter_idx];
+            }
+            return up[(expert * intermediate_dim + inter_idx) * hidden_dim + in];
+        };
+        auto down_value = [&](size_t expert, size_t inter_idx, size_t out) -> float {
+            if (down_shape.size() == 3) {
+                if (down_shape[0] == experts && down_shape[1] == hidden_dim &&
+                    down_shape[2] == intermediate_dim)
+                    return down[(expert * hidden_dim + out) * intermediate_dim + inter_idx];
+                if (down_shape[0] == experts && down_shape[1] == intermediate_dim &&
+                    down_shape[2] == hidden_dim)
+                    return down[(expert * intermediate_dim + inter_idx) * hidden_dim + out];
+                if (down_shape[0] == hidden_dim && down_shape[1] == intermediate_dim &&
+                    down_shape[2] == experts)
+                    return down[(out * intermediate_dim + inter_idx) * experts + expert];
+            }
+            return down[(expert * hidden_dim + out) * intermediate_dim + inter_idx];
+        };
+
+        for (size_t token = 0; token < seq_len; ++token) {
+            std::vector<float> scores(experts, 0.0f);
+            for (size_t expert = 0; expert < experts; ++expert) {
+                float score = 0.0f;
+                for (size_t k = 0; k < hidden_dim; ++k) {
+                    if (router_shape.size() >= 2 && router_shape[0] == experts &&
+                        router_shape[1] == hidden_dim) {
+                        score += normed_states[token * hidden_dim + k] * router[k * experts + expert];
+                    } else {
+                        score += normed_states[token * hidden_dim + k] * router[expert * hidden_dim + k];
+                    }
+                }
+                scores[expert] = score;
+            }
+            std::vector<size_t> order(experts);
+            for (size_t e = 0; e < experts; ++e) order[e] = e;
+            std::sort(order.begin(), order.end(),
+                      [&scores](size_t a, size_t b) { return scores[a] > scores[b]; });
+            float max_score = scores[order[0]];
+            float denom = 0.0f;
+            std::vector<float> weights(top_k);
+            for (size_t k = 0; k < top_k; ++k) denom += std::exp(scores[order[k]] - max_score);
+            for (size_t k = 0; k < top_k; ++k)
+                weights[k] = std::exp(scores[order[k]] - max_score) / denom;
+
+            for (size_t k = 0; k < top_k; ++k) {
+                const size_t expert = order[k];
+                std::vector<float> gate_acts(intermediate_dim, 0.0f);
+                std::vector<float> up_acts(intermediate_dim, 0.0f);
+                for (size_t inter = 0; inter < intermediate_dim; ++inter) {
+                    float gate_act = 0.0f;
+                    float up_act = 0.0f;
+                    for (size_t in = 0; in < hidden_dim; ++in) {
+                        gate_act += normed_states[token * hidden_dim + in] * gate_value(expert, in, inter);
+                        up_act += normed_states[token * hidden_dim + in] * up_value(expert, in, inter);
+                    }
+                    gate_acts[inter] = gate_act / (1.0f + std::exp(-gate_act));
+                    up_acts[inter] = up_act;
+                }
+                for (size_t out = 0; out < hidden_dim; ++out) {
+                    float value = 0.0f;
+                    for (size_t inter = 0; inter < intermediate_dim; ++inter) {
+                        value += gate_acts[inter] * up_acts[inter] * down_value(expert, inter, out);
+                    }
+                    moe_down[token * hidden_dim + out] += weights[k] * value;
+                }
+            }
+        }
+        add_shared_expert(moe_down);
+        if (topology.is_tensor_parallel()) {
+            topology.tp_comm->all_reduce(moe_down.data(), moe_down.size(), distributed::ReduceOp::Sum);
+        }
+        for (size_t i = 0; i < seq_len * hidden_dim; ++i) hidden_states[i] += moe_down[i];
+        if (prof) prof::acc().mlp += prof::now() - t_mlp0;
         return;
     }
 

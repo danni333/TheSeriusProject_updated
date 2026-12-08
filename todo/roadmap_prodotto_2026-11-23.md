@@ -431,6 +431,26 @@ decode) anche se il batching GPU arriva dopo.
   leggibile da CPU). Verifica E2E SmolLM2-135M `--gpu cpu
   --max-batch 2`: `[sched] prefix reuse: 43 tokens`, output
   corretti. `ctest -R "LLaMAInference|Server|Scheduler|E2E"` 50/50.
+- **Fatto (2026-12-06, misure 2.3 — warm prefill / cache FP16
+  completa)**: RTX 3060 Laptop 6GB, prompt ~420 tok ChatML,
+  `max_tokens=1`, prompt distinti per evitare prefix reuse.
+  - Qwen2.5-0.5B Q4_K_M: **cold 4.5-4.7k tok/s** (bench TTFT 85ms/401
+    tok; prompt ~1.6k tok cold 337ms) → **warm ~9.2-9.4k tok/s**
+    (~45ms/430 tok; ~1.6k tok warm 181ms → 9.2k). Stesso prompt su
+    gguf **FP16 denso: 9.96k tok/s** (TTFT 40ms) → warm Q4_K_M ≈
+    **94% del ceiling FP16**.
+  - Qwen2.5-Coder-1.5B Q4_K_M: **cold ~1.0k tok/s** (416ms/421 tok)
+    → **warm ~4.2k tok/s** (~97-109ms/430-460 tok). VRAM steady
+    4.67GiB = packed ~1GiB + dq cache FP16 ~3GiB + KV → la cache
+    lazy si popola per intero e sta in VRAM.
+  - **Decisione: NO-GO** per "cache FP16 completa all'offload"
+    eager al load. Il path warm è già il GEMM FP16 cuBLAS nudo al
+    roofline della GPU; una cache eager sposterebbe solo il dequant
+    one-time (~0.3s su 1.5B, ~40ms su 0.5B) dal primo request al
+    load, a parità di picco VRAM, e perderebbe il fallback per-peso
+    su OOM (`try/catch` → path per-call) che tiene il partial
+    offload >VRAM. Il gap residuo di prefill vs llama.cpp è nel
+    kernel GEMM (tiling/quant-packed), non nel dequant.
 
 ### 4. Partial offload performance — IN LAVORAZIONE (era: feature shipped rotta)
 - **2026-11-29 — modelli >VRAM (Q8_0) debuggati end-to-end**:

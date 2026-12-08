@@ -3077,5 +3077,74 @@ void swiglu_rows(void *out, const void *gu, size_t rows, size_t inter, DType dty
     }
 }
 
+// --- Fused QKV prepare (batched prefill, fused [Q|K|V] GEMM output) ---
+
+// grid = (n_heads + n_kv_heads, rows); block = head_dim/2 threads.
+// blockIdx.x < n_heads -> Q head (col 0, q_bias, q_scale); else K head
+// (col `hidden`, k_bias, scale 1). Rotate-half RoPE identical to rope_kernel.
+template <typename T>
+__global__ void qkv_rope_qk_kernel(T *data, int row_stride, int hidden, int head_dim, int n_heads, float base,
+                                   int pos_begin, const T *q_bias, const T *k_bias, float q_scale)
+{
+    const int half = head_dim / 2;
+    const int head_idx = blockIdx.x;
+    const int row = blockIdx.y;
+    const int i = threadIdx.x;
+    if (i >= half) return;
+
+    const bool is_q = head_idx < n_heads;
+    const int lh = is_q ? head_idx : head_idx - n_heads;
+    const int col0 = is_q ? 0 : hidden;
+    const T *bias = is_q ? q_bias : k_bias;
+    const float scale = is_q ? q_scale : 1.0f;
+
+    const int off0 = row * row_stride + col0 + lh * head_dim + i;
+    const int off1 = off0 + half;
+    float x0 = to_float(data[off0]);
+    float x1 = to_float(data[off1]);
+    if (bias != nullptr) {
+        x0 += to_float(bias[i]);
+        x1 += to_float(bias[i + half]);
+    }
+    const float pos = (float)(row + pos_begin);
+    const float freq = 1.0f / powf(base, (float)(2 * i) / (float)head_dim);
+    const float theta = pos * freq;
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    data[off0] = (T)((x0 * c - x1 * s) * scale);
+    data[off1] = (T)((x0 * s + x1 * c) * scale);
+}
+
+template <typename T>
+__global__ void add_bias_strided_kernel(T *data, int row_stride, int col0, int ncols, const T *bias, int rows)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * ncols) return;
+    const int r = idx / ncols;
+    const int c = idx - r * ncols;
+    data[(size_t)r * (size_t)row_stride + col0 + c] = (T)(to_float(data[(size_t)r * (size_t)row_stride + col0 + c]) +
+                                                      to_float(bias[c]));
+}
+
+void qkv_prepare_f16(void *data, size_t rows, size_t hidden, size_t kv_dim, size_t n_heads, size_t n_kv_heads,
+                     size_t head_dim, float base, int pos_begin, const void *q_bias, const void *k_bias,
+                     const void *v_bias, float q_scale, cudaStream_t stream)
+{
+    if (!data || rows == 0 || head_dim == 0 || head_dim % 2 != 0) return;
+    const int row_stride = (int)(hidden + 2 * kv_dim);
+    const int half = (int)(head_dim / 2);
+    const int threads = half < 32 ? 32 : half;
+    dim3 grid((unsigned)(n_heads + n_kv_heads), (unsigned)rows);
+    qkv_rope_qk_kernel<__half><<<grid, threads, 0, stream>>>(
+        (__half *)data, row_stride, (int)hidden, (int)head_dim, (int)n_heads, base, pos_begin, (const __half *)q_bias,
+        (const __half *)k_bias, q_scale);
+    if (v_bias != nullptr) {
+        const int ncols = (int)kv_dim;
+        const int total = (int)(rows * kv_dim);
+        add_bias_strided_kernel<__half><<<(total + 255) / 256, 256, 0, stream>>>(
+            (__half *)data, row_stride, (int)(hidden + kv_dim), ncols, (const __half *)v_bias, (int)rows);
+    }
+}
+
 }  // namespace hal
 }  // namespace serius

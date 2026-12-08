@@ -54,6 +54,7 @@ class ArgsParser
     std::string program_name_;
     std::string description_;
     std::vector<Flag> flags_;
+    std::vector<std::pair<std::string, std::string>> parsed_flags_;
     std::vector<std::string> positionals_;
     std::string error_;
 

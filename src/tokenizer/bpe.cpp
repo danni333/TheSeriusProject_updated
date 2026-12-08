@@ -23,6 +23,7 @@ void BPETokenizer::init_basic_vocab()
     vocab_.merges.clear();
     vocab_.merge_ranks.clear();
     special_tokens_.clear();
+    chat_template_.clear();
     is_gpt2_byte_level_ = false;
     is_sentencepiece_ = false;
 
@@ -348,6 +349,7 @@ void BPETokenizer::load(const std::string &path_str)
     vocab_.merges.clear();
     vocab_.merge_ranks.clear();
     special_tokens_.clear();
+    chat_template_.clear();
 
     // 1. Check for our internal format
     if (json_in.contains("vocab") && json_in["vocab"].is_array()) {
@@ -515,6 +517,7 @@ void BPETokenizer::load_from_gguf(const io::GGUFTokenizerData &data)
     vocab_.merges.clear();
     vocab_.merge_ranks.clear();
     special_tokens_.clear();
+    chat_template_ = data.chat_template;
     is_gpt2_byte_level_ = false;
     is_sentencepiece_ = false;
     bos_id_ = static_cast<TokenId>(data.bos_token_id);

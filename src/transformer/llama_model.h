@@ -27,6 +27,7 @@ enum class ModelArchitecture
     kGemma,   // Gemma: RMSNorm + GeLU MLP non-gated + softcap + emb scale + attn globale/sliding
     kMistral, // Mistral: RMSNorm + SiLU/SwiGLU + sliding-window attention + RoPE
     kPhi,     // Phi: RMSNorm + rotary parziale + RoPE scaling
+    kMoE,     // Mixtral/Qwen-MoE/DeepSeek: routed expert MLP
 };
 
 /// LLaMA/HuggingFace config (config.json from HF).
@@ -49,6 +50,11 @@ struct LLamaConfig
     float embedding_scale = 1.0f;     // Gemma scala gli embedding per sqrt(d_model)
     bool partial_rotary = false;      // Phi: RoPE solo su un sotto-insieme di dimensioni
     bool layernorm = false;           // true → LayerNorm (con beta) invece di RMSNorm
+    bool moe_enabled = false;
+    size_t num_experts = 0;
+    size_t moe_top_k = 0;
+    size_t moe_expert_intermediate_size = 0;
+    size_t moe_shared_intermediate_size = 0;
 };
 
 /// One LLaMA decoder layer: RMSNorm, Q/K/V/O attention, RMSNorm, MLP (gate/up/down + SiLU).
@@ -89,6 +95,15 @@ class LLaMABlock
     /// by the GGUF loader. Used by the M==1 decode path (matvec_q); the FP32
     /// Node params above remain the source of truth for training/prefill.
     quant::QuantWeight q_w, k_w, v_w, o_w, gate_w, up_w, down_w;
+    quant::QuantWeight moe_router_w;
+    std::vector<quant::QuantWeight> moe_gate_exps_w;
+    std::vector<quant::QuantWeight> moe_up_exps_w;
+    std::vector<quant::QuantWeight> moe_down_exps_w;
+    core::Tensor moe_router_dense;
+    core::Tensor moe_gate_exps_dense;
+    core::Tensor moe_up_exps_dense;
+    core::Tensor moe_down_exps_dense;
+    core::Tensor moe_shared_gate;
     /// Fused q|k|v and gate|up row-concatenated weights (same type/in/row_bytes)
     /// for fewer, larger GEMV calls in the decode path.
     quant::QuantWeight qkv_w, gate_up_w;

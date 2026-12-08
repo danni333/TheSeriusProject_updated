@@ -15,6 +15,7 @@
 /// Thread count: SERIUS_SPIN_THREADS env, else min(hardware_concurrency, 8).
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -59,8 +60,9 @@ class SpinPool
         return on;
     }
 
-    /// Hint that a burst of jobs is starting/ending (idle policy hook,
-    /// implemented in Fase D). Currently a no-op.
+    /// Burst hints kept for API compatibility: the worker idle policy is
+    /// automatic (spin budget -> condvar park), so no explicit bracketing
+    /// is needed around decode loops.
     void begin_burst() {}
     void end_burst() {}
 
@@ -84,6 +86,13 @@ class SpinPool
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::mutex dispatch_mtx_;
+    // Idle policy (Fase 73e/D4): after a spin budget with no job, workers
+    // park on sleep_cv_ instead of burning a core. parallel_for notifies
+    // when sleepers_ > 0; the mutex+epoch re-check inside the worker closes
+    // the missed-wakeup race.
+    std::mutex sleep_mtx_;
+    std::condition_variable sleep_cv_;
+    std::atomic<int> sleepers_{0};
     size_t nthreads_ = 1;
 };
 

@@ -2,24 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 
 #ifdef _MSC_VER
 #include <immintrin.h>
-#endif
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
-#ifdef __unix__
-#include <sched.h>
 #endif
 
 namespace serius {
@@ -52,16 +39,14 @@ inline void spin_pause()
 #endif
 }
 
-inline void relax()
-{
-#ifdef _WIN32
-    Sleep(0);
-#elif defined(__unix__)
-    sched_yield();
-#else
-    std::this_thread::yield();
-#endif
-}
+// Spin budget before a worker parks on the condvar. ~1M pauses is roughly
+// 10-40 ms depending on uarch — long enough to stay hot across intra-token
+// dispatch gaps (sub-ms to a few ms), short enough to release cores when
+// the engine is truly idle (between requests).
+constexpr long kSpinBudget = 1000000;
+// Safety-net timeout for the parked wait; dispatches notify explicitly,
+// this only bounds the damage of a hypothetical missed wakeup.
+constexpr auto kParkTimeout = std::chrono::milliseconds(100);
 
 }  // namespace
 
@@ -99,6 +84,11 @@ SpinPool::~SpinPool()
     // shared_.job, whose captured references may already be dangling.
     // Workers poll stop_ every spin iteration and exit on their own.
     stop_.store(true, std::memory_order_release);
+    {
+        // Wake parked workers so join() doesn't wait out kParkTimeout.
+        std::lock_guard<std::mutex> lk(sleep_mtx_);
+        sleep_cv_.notify_all();
+    }
     for (auto &t : workers_) {
         if (t.joinable()) {
             t.join();
@@ -125,14 +115,28 @@ void SpinPool::worker_loop(int idx)
             job(idx);
             shared_.remaining.fetch_sub(1, std::memory_order_release);
             idle_spins = 0;
-        } else {
-            // Spin briefly, then yield to avoid burning a core forever.
-            if (++idle_spins > 200000) {
-                relax();
-                idle_spins = 0;
-            } else {
-                spin_pause();
+        } else if (++idle_spins > kSpinBudget) {
+            // Park instead of spinning forever: publish sleepers_ under
+            // sleep_mtx_ and re-check epoch before waiting. A dispatcher
+            // that bumps epoch after our check either sees sleepers_ > 0
+            // (notify reaches us inside wait_for) or bumped before we
+            // published (our re-check sees the new epoch and skips wait).
+            {
+                std::unique_lock<std::mutex> lk(sleep_mtx_);
+                ++sleepers_;
+                if (shared_.epoch.load(std::memory_order_acquire) == seen &&
+                    !stop_.load(std::memory_order_acquire)) {
+                    sleep_cv_.wait_for(lk, kParkTimeout);
+                }
+                --sleepers_;
             }
+            // If the wait ended with no new epoch (timeout, not a dispatch),
+            // stay parked on the next iteration instead of re-spinning the
+            // whole budget — keeps idle CPU near zero. When work did arrive
+            // the loop top picks it up before this counter matters.
+            idle_spins = (shared_.epoch.load(std::memory_order_acquire) == seen) ? kSpinBudget : 0;
+        } else {
+            spin_pause();
         }
     }
 }
@@ -165,6 +169,10 @@ void SpinPool::parallel_for(size_t n_items, size_t /*grain*/,
     shared_.remaining.store(T - 1, std::memory_order_relaxed);
     // Release: workers must see job + remaining before epoch.
     shared_.epoch.fetch_add(1, std::memory_order_release);
+    if (sleepers_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(sleep_mtx_);
+        sleep_cv_.notify_all();
+    }
 
     // Caller runs chunk 0.
     shared_.job(0);
@@ -173,7 +181,7 @@ void SpinPool::parallel_for(size_t n_items, size_t /*grain*/,
     long spins = 0;
     while (shared_.remaining.load(std::memory_order_acquire) != 0) {
         if (++spins > 2000000) {
-            relax();
+            std::this_thread::yield();
             spins = 0;
         } else {
             spin_pause();

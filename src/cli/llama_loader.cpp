@@ -180,6 +180,11 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
                 config.attention_softcap = mc.attention_softcap;
                 config.logit_softcap = mc.logit_softcap;
                 config.embedding_scale = mc.embedding_scale;
+                config.moe_enabled = mc.moe_enabled;
+                config.num_experts = mc.num_experts;
+                config.moe_top_k = mc.top_k;
+                config.moe_expert_intermediate_size = mc.moe_expert_intermediate_size;
+                config.moe_shared_intermediate_size = mc.moe_shared_intermediate_size;
                 // GGUF has no reliable vocab_size key for all archs; the
                 // tokenizer (loaded from the same file) knows the truth.
                 if (tokenizer.vocab_size() > 0) {
@@ -197,10 +202,15 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
         const std::string arch = io::gguf_architecture(gguf_candidate);
         if (arch == "gemma" || arch == "gemma2") {
             config.architecture = model::ModelArchitecture::kGemma;
-        } else if (arch == "mistral" || arch == "mixtral") {
+        } else if (arch == "mixtral") {
+            config.architecture = model::ModelArchitecture::kMoE;
+        } else if (arch == "mistral") {
             config.architecture = model::ModelArchitecture::kMistral;
         } else if (arch == "phi" || arch == "phi2" || arch == "phi3") {
             config.architecture = model::ModelArchitecture::kPhi;
+        } else if (arch.find("moe") != std::string::npos ||
+                   arch.find("expert") != std::string::npos) {
+            config.architecture = model::ModelArchitecture::kMoE;
         } else {
             config.architecture = model::ModelArchitecture::kLlama;  // llama, qwen2, qwen2.5, ...
         }

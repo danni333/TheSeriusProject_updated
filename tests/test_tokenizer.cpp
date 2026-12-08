@@ -54,6 +54,27 @@ TEST(TokenizerTest, SpecialTokens)
     EXPECT_EQ(tokenizer.get_id("<EOS>"), BPETokenizer::EOS_ID);
 }
 
+TEST(TokenizerTest, KeepsChatTemplateFromGguf)
+{
+    io::GGUFTokenizerData data;
+    data.valid = true;
+    data.tokens = {"<｜begin_of_sentence｜>", "<｜User｜>", "<｜Assistant｜>", "<｜end▁of▁sentence｜>"};
+    data.token_types = {3, 3, 3, 3};
+    data.bos_token_id = 0;
+    data.eos_token_id = 3;
+    data.chat_template =
+        "{{ bos_token }}{{ messages[0]['content'] }}<｜User｜><｜Assistant｜><｜end▁of▁sentence｜>";
+
+    BPETokenizer tokenizer;
+    tokenizer.load_from_gguf(data);
+
+    EXPECT_EQ(tokenizer.chat_template(), data.chat_template);
+    EXPECT_EQ(tokenizer.get_token(tokenizer.bos_id()), data.tokens[0]);
+    EXPECT_EQ(tokenizer.get_id(data.tokens[1]), 1);
+    EXPECT_EQ(tokenizer.get_id(data.tokens[2]), 2);
+    EXPECT_EQ(tokenizer.get_id(data.tokens[3]), 3);
+}
+
 TEST(TokenizerTest, GgufBpeUsesMergeOrderInsteadOfTokenIds)
 {
     io::GGUFTokenizerData data;

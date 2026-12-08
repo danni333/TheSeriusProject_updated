@@ -505,7 +505,11 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
     const size_t vocab_size = cfg.vocab_size;
     const size_t hidden = cfg.hidden_size;
     const size_t num_layers = cfg.num_hidden_layers;
-    const size_t inter_size = cfg.intermediate_size;
+    const size_t inter_size =
+        cfg.moe_expert_intermediate_size > 0 ? cfg.moe_expert_intermediate_size : cfg.intermediate_size;
+    const size_t shared_inter_size =
+        cfg.moe_shared_intermediate_size > 0 ? cfg.moe_shared_intermediate_size : inter_size;
+    const bool has_moe_shared_expert = cfg.moe_shared_intermediate_size > 0;
     const size_t head_dim = hidden / cfg.num_attention_heads;
     const size_t kv_dim = cfg.num_key_value_heads * head_dim;
 
@@ -618,6 +622,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
 
     // Layers — local index li maps to global transformer layer pp_start+li.
     const bool is_gemma = cfg.architecture == model::ModelArchitecture::kGemma;
+    const bool is_moe = cfg.architecture == model::ModelArchitecture::kMoE;
     // Gemma GGUFs store Q/K in plain HF order — no RoPE head-pair permutation.
     const bool do_rope_perm = rope_perm && !is_gemma;
     for (size_t li = 0; li < model->layers().size(); ++li) {
@@ -665,9 +670,32 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             copy_tensor(pfx + "attn_v.bias", block->v_bias->data.data(), 1, kv_dim, false);
             require_tensor(pfx + "attn_output.weight", block->o_proj->data.data(), hidden, hidden, true);
             require_tensor(pfx + "ffn_norm.weight", block->post_attention_layernorm_weight->data.data(), 1, hidden, false);
-            require_tensor(pfx + "ffn_gate.weight", block->gate_proj->data.data(), inter_size, hidden, true);
-            require_tensor(pfx + "ffn_up.weight", block->up_proj->data.data(), inter_size, hidden, true);
-            require_tensor(pfx + "ffn_down.weight", block->down_proj->data.data(), hidden, inter_size, true);
+            if (!is_moe) {
+                require_tensor(pfx + "ffn_gate.weight", block->gate_proj->data.data(), inter_size, hidden, true);
+                require_tensor(pfx + "ffn_up.weight", block->up_proj->data.data(), inter_size, hidden, true);
+                require_tensor(pfx + "ffn_down.weight", block->down_proj->data.data(), hidden, inter_size, true);
+            } else {
+                auto copy_moe_required = [&](const std::string &name, core::Tensor &dst) {
+                    auto it = tensors.find(pfx + name);
+                    if (it == tensors.end()) {
+                        if (qmap.find(pfx + name) == qmap.end()) {
+                            missing_required.push_back(pfx + name);
+                        }
+                        return;
+                    }
+                    dst = it->second;
+                };
+                copy_moe_required("ffn_gate_inp.weight", block->moe_router_dense);
+                copy_moe_required("ffn_gate_exps.weight", block->moe_gate_exps_dense);
+                copy_moe_required("ffn_up_exps.weight", block->moe_up_exps_dense);
+                copy_moe_required("ffn_down_exps.weight", block->moe_down_exps_dense);
+                if (has_moe_shared_expert) {
+                    copy_moe_required("ffn_gate_inp_shexp.weight", block->moe_shared_gate);
+                    copy_moe_required("ffn_gate_shexp.weight", block->gate_proj->data);
+                    copy_moe_required("ffn_up_shexp.weight", block->up_proj->data);
+                    copy_moe_required("ffn_down_shexp.weight", block->down_proj->data);
+                }
+            }
         }
     }
 
@@ -743,6 +771,29 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         }
         return w;
     };
+    auto take_expert_quant = [&](const std::string &name, size_t exp_in, size_t exp_out,
+                                 size_t experts) -> std::vector<quant::QuantWeight> {
+        auto it = qmap.find(name);
+        if (it == qmap.end() || it->second.in != exp_in || it->second.out != exp_out * experts) {
+            return {};
+        }
+        quant::QuantWeight packed = std::move(it->second);
+        const size_t row_bytes = packed.row_bytes();
+        const size_t bytes_per_expert = row_bytes * exp_out;
+        if (row_bytes == 0 || packed.bytes.size() != bytes_per_expert * experts) {
+            return {};
+        }
+        std::vector<quant::QuantWeight> result(experts);
+        for (size_t expert = 0; expert < experts; ++expert) {
+            auto &weight = result[expert];
+            weight.type = packed.type;
+            weight.in = exp_in;
+            weight.out = exp_out;
+            const size_t begin = expert * bytes_per_expert;
+            weight.bytes.assign(packed.bytes.begin() + begin, packed.bytes.begin() + begin + bytes_per_expert);
+        }
+        return result;
+    };
 
     for (size_t li = 0; li < model->layers().size(); ++li) {
         const size_t l = pp_start + li;
@@ -753,9 +804,58 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         block->k_w = take_quant(p + "attn_k.weight", rope_perm, hidden, kv_dim);
         block->v_w = take_quant(p + "attn_v.weight", false, hidden, kv_dim);
         block->o_w = take_quant(p + "attn_output.weight", false, hidden, hidden);
-        block->gate_w = take_quant(p + "ffn_gate.weight", false, hidden, inter_size);
-        block->up_w = take_quant(p + "ffn_up.weight", false, hidden, inter_size);
-        block->down_w = take_quant(p + "ffn_down.weight", false, inter_size, hidden);
+        const std::string gate_name = has_moe_shared_expert ? "ffn_gate_shexp.weight" : "ffn_gate.weight";
+        const std::string up_name = has_moe_shared_expert ? "ffn_up_shexp.weight" : "ffn_up.weight";
+        const std::string down_name = has_moe_shared_expert ? "ffn_down_shexp.weight" : "ffn_down.weight";
+        block->gate_w = take_quant(p + gate_name, false, hidden, shared_inter_size);
+        block->up_w = take_quant(p + up_name, false, hidden, shared_inter_size);
+        block->down_w = take_quant(p + down_name, false, shared_inter_size, hidden);
+        block->moe_router_w = take_quant(p + "ffn_gate_inp.weight", false, hidden, cfg.num_experts);
+        if (!block->moe_router_w.valid()) {
+            auto router = tensors.find(p + "ffn_gate_inp.weight");
+            if (router != tensors.end()) {
+                block->moe_router_dense = router->second;
+            }
+        }
+        if (is_moe) {
+            block->moe_gate_exps_w =
+                take_expert_quant(p + "ffn_gate_exps.weight", hidden, inter_size, cfg.num_experts);
+            block->moe_up_exps_w =
+                take_expert_quant(p + "ffn_up_exps.weight", hidden, inter_size, cfg.num_experts);
+            block->moe_down_exps_w =
+                take_expert_quant(p + "ffn_down_exps.weight", inter_size, hidden, cfg.num_experts);
+            auto packed_experts_valid = [&](const std::vector<quant::QuantWeight> &weights, size_t in,
+                                            size_t out) {
+                return weights.size() == cfg.num_experts &&
+                       std::all_of(weights.begin(), weights.end(), [&](const quant::QuantWeight &weight) {
+                           return weight.valid() && weight.in == in && weight.out == out;
+                       });
+            };
+            if ((!block->moe_router_w.valid() && block->moe_router_dense.size() == 0) ||
+                (block->moe_gate_exps_dense.size() == 0 &&
+                 !packed_experts_valid(block->moe_gate_exps_w, hidden, inter_size)) ||
+                (block->moe_up_exps_dense.size() == 0 &&
+                 !packed_experts_valid(block->moe_up_exps_w, hidden, inter_size)) ||
+                (block->moe_down_exps_dense.size() == 0 &&
+                 !packed_experts_valid(block->moe_down_exps_w, inter_size, hidden)) ||
+                (has_moe_shared_expert &&
+                 (block->moe_shared_gate.size() != hidden ||
+                  ((block->gate_proj->data.size() == 0 || block->up_proj->data.size() == 0 ||
+                    block->down_proj->data.size() == 0) &&
+                   (!block->gate_w.valid() || !block->up_w.valid() || !block->down_w.valid()))))) {
+                std::cerr << "[Loader] GGUF: missing or invalid MoE router/expert tensors at " << p << "\n";
+                return false;
+            }
+        }
+        auto copy_moe_tensor = [&](const char *suffix, core::Tensor &dst) {
+            auto it = tensors.find(p + suffix);
+            if (it != tensors.end()) {
+                dst = it->second;
+            }
+        };
+        copy_moe_tensor("ffn_gate_exps.weight", block->moe_gate_exps_dense);
+        copy_moe_tensor("ffn_up_exps.weight", block->moe_up_exps_dense);
+        copy_moe_tensor("ffn_down_exps.weight", block->moe_down_exps_dense);
 
         // SERIUS_REQUANT=q41|q40: requantize Q8_0 layer weights to a lower
         // bitwidth at load. Decode is DRAM-bound (~8.4 GB/s streaming), so
@@ -970,11 +1070,26 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
                 (block->q_w.valid() && block->k_w.valid() && block->v_w.valid());
             // Gemma MLP is non-gated: gate_proj/gate_w are unused; coverage
             // rests on up_proj (+ fused gate_up_w, which is invalid for Gemma).
+            const bool routed_moe_cov =
+                (block->moe_gate_exps_dense.size() > 0 && block->moe_up_exps_dense.size() > 0 &&
+                 block->moe_down_exps_dense.size() > 0) ||
+                (!block->moe_gate_exps_w.empty() && !block->moe_up_exps_w.empty() &&
+                 !block->moe_down_exps_w.empty());
+            const bool shared_moe_cov =
+                !has_moe_shared_expert ||
+                (block->moe_shared_gate.size() == hidden &&
+                 (block->gate_up_w.valid() ||
+                  (block->gate_w.valid() && block->up_w.valid()) ||
+                  (block->gate_proj->data.size() > 0 && block->up_proj->data.size() > 0)) &&
+                 (block->down_w.valid() || block->down_proj->data.size() > 0));
+            const bool moe_cov = routed_moe_cov && shared_moe_cov;
             const bool gu_cov = is_gemma
                 ? (block->gate_up_w.valid() || block->up_w.valid())
-                : (block->gate_up_w.valid() || (block->gate_w.valid() && block->up_w.valid()));
+                : is_moe
+                    ? moe_cov
+                    : (block->gate_up_w.valid() || (block->gate_w.valid() && block->up_w.valid()));
             // Gemma MLP is non-gated: gate_proj is unused and intentionally empty.
-            const bool gate_required = !is_gemma;
+            const bool gate_required = !is_gemma && !is_moe;
             auto missing_weight = [&](core::autograd::Node *param, bool covered) {
                 return param != nullptr && param->data.size() == 0 && !covered;
             };
@@ -984,7 +1099,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
                 missing_weight(block->o_proj.get(), block->o_w.valid()) ||
                 (gate_required && missing_weight(block->gate_proj.get(), gu_cov)) ||
                 missing_weight(block->up_proj.get(), gu_cov) ||
-                missing_weight(block->down_proj.get(), block->down_w.valid())) {
+                missing_weight(block->down_proj.get(), is_moe ? moe_cov : block->down_w.valid())) {
                 std::cerr << "[Loader] packed-only: a projection has neither FP32 nor packed weights - "
                              "refusing to load "
                           << gguf_path << "\n";

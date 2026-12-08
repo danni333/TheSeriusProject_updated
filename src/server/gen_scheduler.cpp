@@ -34,11 +34,15 @@ LlamaGenScheduler::LlamaGenScheduler(model::LLaMAModel &model, BPETokenizer &tok
       metrics_(metrics),
       default_timeout_ms_(default_timeout_ms)
 {
-    // CUDA decode graphs embed one KVCache's pointers and the graph context
-    // is process-global: with N slots interleaving decodes, every admit
-    // would destroy+recapture the graph. Force the eager path for the
-    // scheduler's lifetime (refcounted — other schedulers/models compose).
-    infer::llama_decode_graphs_disable();
+    // Decode graphs stay ENABLED for single-slot steps: llama_decode_batch
+    // routes m==1 through llama_forward_single_token (CUDA graph, ~5x faster
+    // than eager), while m>1 uses fused Mx1 / eager per-slot and never
+    // touches graphs. The process-global graph context is recaptured only
+    // when the lone active slot's cache changes — rare and cheap. Safety
+    // for multi-model serving is handled by llama_decode_scheduler_enter:
+    // with >=2 schedulers graphs_disabled() forces the eager path.
+    // SERIUS_NO_GRAPH still force-disables via env.
+    infer::llama_decode_scheduler_enter();
     // Prefix KV reuse: on by default; SERIUS_PREFIX_CACHE=0 disables,
     // SERIUS_PREFIX_CACHE_MAX overrides the entry cap.
     if (const char *e = std::getenv("SERIUS_PREFIX_CACHE"); e && e[0] == '0') {
@@ -53,7 +57,7 @@ LlamaGenScheduler::LlamaGenScheduler(model::LLaMAModel &model, BPETokenizer &tok
 LlamaGenScheduler::~LlamaGenScheduler()
 {
     shutdown();
-    infer::llama_decode_graphs_enable();
+    infer::llama_decode_scheduler_leave();
 }
 
 size_t LlamaGenScheduler::running_count() const
@@ -115,7 +119,7 @@ std::shared_ptr<GenSlot> LlamaGenScheduler::submit(const std::string &prompt, co
     if (params.stream) {
         s->fmt = std::make_unique<ChatSseFormatter>(params.req_id.empty() ? "chatcmpl-batch" : params.req_id,
                                                     params.model_name, params.stop, params.include_usage,
-                                                    params.top_logprobs >= 0);
+                                                    params.top_logprobs >= 0, params.choice_index, params.emit_done);
         push_chunk(*s, s->fmt->intro());
     }
     s->sampler = infer::Sampler(params.temperature, params.top_k, params.top_p, params.seed);
@@ -530,7 +534,7 @@ GenerationResult gen_slot_result(const std::shared_ptr<GenSlot> &slot, uint64_t 
     return res;
 }
 
-void gen_slot_stream(const std::shared_ptr<GenSlot> &slot, httplib::DataSink &sink)
+void gen_slot_stream(const std::shared_ptr<GenSlot> &slot, httplib::DataSink &sink, bool close_sink)
 {
     for (;;) {
         std::vector<std::string> ready;
@@ -549,7 +553,7 @@ void gen_slot_stream(const std::shared_ptr<GenSlot> &slot, httplib::DataSink &si
             }
         }
         if (done) {
-            if (sink.done) sink.done();
+            if (close_sink && sink.done) sink.done();
             return;
         }
     }

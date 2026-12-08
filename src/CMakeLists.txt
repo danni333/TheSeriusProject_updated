@@ -94,7 +94,6 @@ add_library(serius_core
     mcp/audit.cpp
     mcp/server.cpp
     server/metrics.cpp
-    server/batcher.cpp
     server/logging.cpp
     data/minhash.cpp
     data/lsh.cpp
@@ -367,6 +366,21 @@ add_executable(serius cli/serius_cli.cpp
     cli/cmd_mcp.cpp)
 target_link_libraries(serius PRIVATE serius_core serius_server hub)
 target_include_directories(serius PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# --- Native C API shared library (FFI for C/Python/Go/Rust) ---
+add_library(serius_c SHARED
+    c_api/serius_c.cpp
+    cli/llama_loader.cpp
+)
+target_link_libraries(serius_c PRIVATE serius_core serius_server hub)
+target_include_directories(serius_c
+    PUBLIC ${CMAKE_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+)
+set_target_properties(serius_c PROPERTIES
+    OUTPUT_NAME "serius_c"
+    WINDOWS_EXPORT_ALL_SYMBOLS OFF
+)
 
 if(SERIUS_EXPERIMENTAL_EVAL)
     target_sources(serius PRIVATE cli/cmd_eval.cpp)

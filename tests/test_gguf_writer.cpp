@@ -70,6 +70,9 @@ void write_hf_dir(const std::filesystem::path &dir, const TinyCfg &c,
             << "\"max_position_embeddings\":512,"
             << "\"rms_norm_eps\":1e-5,"
             << "\"rope_theta\":10000.0"
+            << (model_type == "mixtral"
+                    ? ",\"num_local_experts\":8,\"num_experts_per_tok\":2"
+                    : "")
             << "}\n";
     }
 
@@ -148,6 +151,60 @@ TEST(GGUFWritTest, WritesValidGgufReadableByLoader)
     auto emb = tensors.find("token_embd.weight");
     ASSERT_NE(emb, tensors.end());
     EXPECT_EQ(emb->second.shape(), (std::vector<size_t>{c.hidden, c.vocab}));
+}
+
+TEST(GGUFWritTest, ParsesLlamaLikeArchitectureMetadata)
+{
+    std::mt19937 rng(42);
+
+    struct Case
+    {
+        const char *model_type;
+        int architecture;
+        bool partial_rotary;
+        float embedding_scale;
+    };
+
+    const Case cases[] = {
+        {"llama", 0, false, 1.0f},
+        {"mistral", 2, false, 1.0f},
+        {"mixtral", 4, false, 1.0f},
+        {"qwen2moe", 4, false, 1.0f},
+        {"gemma", 1, false, 8.0f},
+        {"gemma2", 1, false, 8.0f},
+        {"phi3", 3, true, 1.0f},
+    };
+
+    for (const auto &tc : cases) {
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("serius_gguf_arch_" + std::string(tc.model_type));
+        const auto out = dir.parent_path() /
+                         ("serius_gguf_arch_" + std::string(tc.model_type) + ".gguf");
+        rm_rf(dir);
+        rm_rf(out);
+
+        TinyCfg c;
+        write_hf_dir(dir, c, tc.model_type, false, rng);
+        ASSERT_TRUE(io::write_hf_dir_to_gguf(dir.string(), out.string()))
+            << tc.model_type;
+
+        EXPECT_EQ(io::gguf_architecture(out.string()), tc.model_type);
+        auto cfg = io::gguf_to_model_config(out.string());
+        EXPECT_EQ(cfg.architecture, tc.architecture) << tc.model_type;
+        EXPECT_EQ(cfg.partial_rotary, tc.partial_rotary) << tc.model_type;
+        EXPECT_FLOAT_EQ(cfg.embedding_scale, tc.embedding_scale) << tc.model_type;
+        if (std::string(tc.model_type) == "mixtral") {
+            EXPECT_TRUE(cfg.moe_enabled);
+            EXPECT_EQ(cfg.num_experts, 8u);
+            EXPECT_EQ(cfg.top_k, 2u);
+        }
+        if (std::string(tc.model_type) == "qwen2moe") {
+            EXPECT_TRUE(cfg.moe_enabled);
+        }
+
+        rm_rf(dir);
+        rm_rf(out);
+    }
 }
 
 TEST(GGUFWritTest, RoundtripIntoLlamaModel)

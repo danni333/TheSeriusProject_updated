@@ -771,12 +771,14 @@ GenerationResult generate_llama(const model::LLaMAModel &model, BPETokenizer &to
 }
 
 ChatSseFormatter::ChatSseFormatter(std::string req_id, std::string model_name, std::vector<std::string> stop,
-                                   bool include_usage, bool want_logprobs)
+                                   bool include_usage, bool want_logprobs, int choice_index, bool emit_done)
     : req_id_(std::move(req_id)),
       model_name_(std::move(model_name)),
       stop_(std::move(stop)),
       include_usage_(include_usage),
-      want_logprobs_(want_logprobs)
+      want_logprobs_(want_logprobs),
+      choice_index_(choice_index),
+      emit_done_(emit_done)
 {
     created_ = static_cast<int64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
@@ -791,7 +793,8 @@ std::string ChatSseFormatter::intro() const
                         {"object", "chat.completion.chunk"},
                         {"created", created_},
                         {"model", model_name_},
-                        {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}};
+                        {"choices",
+                         {{{"index", choice_index_}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}};
     return "data: " + j.dump() + "\n\n";
 }
 
@@ -800,7 +803,7 @@ std::string ChatSseFormatter::delta_chunk(const std::string &text)
     if (text.empty()) {
         return "";
     }
-    nlohmann::json choice = {{"index", 0}, {"delta", {{"content", text}}}, {"finish_reason", nullptr}};
+    nlohmann::json choice = {{"index", choice_index_}, {"delta", {{"content", text}}}, {"finish_reason", nullptr}};
     if (want_logprobs_) {
         nlohmann::json arr = nlohmann::json::array();
         size_t covered = 0;
@@ -866,7 +869,7 @@ std::string ChatSseFormatter::finish(const char *finish_reason, size_t prompt_to
         {"object", "chat.completion.chunk"},
         {"created", created_},
         {"model", model_name_},
-        {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish_reason}}}}};
+        {"choices", {{{"index", choice_index_}, {"delta", nlohmann::json::object()}, {"finish_reason", finish_reason}}}}};
     out += "data: " + stop_chunk.dump() + "\n\n";
 
     if (include_usage_) {
@@ -881,7 +884,9 @@ std::string ChatSseFormatter::finish(const char *finish_reason, size_t prompt_to
                                         {"total_tokens", prompt_tokens + completion_tokens_}}}};
         out += "data: " + usage_chunk.dump() + "\n\n";
     }
-    out += "data: [DONE]\n\n";
+    if (emit_done_) {
+        out += "data: [DONE]\n\n";
+    }
     return out;
 }
 
@@ -890,7 +895,8 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
                   const std::string &req_id, const std::string &model_name, httplib::DataSink &sink,
                   InferenceMetrics *metrics, std::vector<TokenId> *kv_ids, bool prepend_bos,
                   const std::vector<std::string> &stop, bool include_usage, float frequency_penalty,
-                  float presence_penalty, int top_logprobs, const nlohmann::json *json_schema)
+                  float presence_penalty, int top_logprobs, const nlohmann::json *json_schema, int choice_index,
+                  bool emit_done, size_t *out_prompt_tokens, size_t *out_completion_tokens)
 {
     std::unique_ptr<infer::JsonSchemaDecoder> grammar;
     if (json_schema != nullptr && json_schema->is_object()) {
@@ -920,7 +926,7 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
     const std::vector<float> *counts_ptr = penalties_on ? &tok_counts : nullptr;
     const bool want_logprobs = top_logprobs >= 0;
 
-    ChatSseFormatter fmt(req_id, model_name, stop, include_usage, want_logprobs);
+    ChatSseFormatter fmt(req_id, model_name, stop, include_usage, want_logprobs, choice_index, emit_done);
     {
         const std::string intro_str = fmt.intro();
         sink.write(intro_str.data(), intro_str.size());
@@ -979,6 +985,8 @@ void stream_llama(const model::LLaMAModel &model, BPETokenizer &tokenizer, const
     const std::string tail_str = fmt.finish(stopped ? "stop" : "length", prompt_tokens);
     sink.write(tail_str.data(), tail_str.size());
 
+    if (out_prompt_tokens) *out_prompt_tokens = prompt_tokens;
+    if (out_completion_tokens) *out_completion_tokens = fmt.completion_tokens();
     if (kv_ids) {
         *kv_ids = ids;
     }

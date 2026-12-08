@@ -152,6 +152,18 @@ void gqa_decode_attention_f16_batch(const void *q, const void *const K[8], const
                                     size_t m, void *out, int n_heads, int n_kv, int head_dim, int kv_dim,
                                     int q_stride_elems, cudaStream_t stream = nullptr);
 
+/// Fused QKV post-GEMM prep for the batched-prefill fused layout: `data` is a
+/// {rows, hidden + 2*kv_dim} FP16 row-major buffer holding [Q | K | V] column
+/// blocks (as produced by the fused qkv GEMM). One launch applies, in place:
+///   Q cols [0, hidden):           += q_bias, RoPE at pos row+pos_begin, *= q_scale
+///   K cols [hidden, +kv_dim):     += k_bias, RoPE at pos row+pos_begin
+///   V cols [hidden+kv_dim, end):  += v_bias
+/// Replaces add_row_bias x3 + rope x2 + scale_inplace (6 launches) with 2.
+/// Bias pointers may be nullptr (skipped). FP16 only.
+void qkv_prepare_f16(void *data, size_t rows, size_t hidden, size_t kv_dim, size_t n_heads, size_t n_kv_heads,
+                     size_t head_dim, float base, int pos_begin, const void *q_bias, const void *k_bias,
+                     const void *v_bias, float q_scale, cudaStream_t stream = nullptr);
+
 /// Batched SwiGLU: gu is [rows, 2*inter] (gate cols then up cols), out is the
 /// contiguous [rows, inter] activation consumed by the down projection.
 void swiglu_rows(void *out, const void *gu, size_t rows, size_t inter, DType dtype, cudaStream_t stream = nullptr);

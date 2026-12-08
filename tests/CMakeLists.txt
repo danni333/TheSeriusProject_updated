@@ -17,6 +17,17 @@ target_link_libraries(test_hal PRIVATE serius_core gtest_main)
 add_executable(test_server test_server.cpp)
 target_link_libraries(test_server PRIVATE serius_server gtest_main)
 
+add_executable(test_c_api test_c_api.cpp)
+target_link_libraries(test_c_api PRIVATE serius_c serius_core gtest_main)
+target_include_directories(test_c_api PRIVATE ${CMAKE_SOURCE_DIR}/include)
+if(WIN32)
+    add_custom_command(TARGET test_c_api POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:serius_c>
+            $<TARGET_FILE_DIR:test_c_api>
+    )
+endif()
+
 add_executable(test_e2e test_e2e.cpp)
 target_link_libraries(test_e2e PRIVATE serius_server gtest_main)
 target_compile_definitions(test_e2e PRIVATE
@@ -198,9 +209,6 @@ add_executable(test_eval test_eval.cpp)
 target_link_libraries(test_eval PRIVATE serius_core gtest_main)
 
 endif()
-add_executable(test_batcher test_batcher.cpp)
-target_link_libraries(test_batcher PRIVATE serius_core gtest_main)
-
 add_executable(test_dedup test_dedup.cpp)
 target_link_libraries(test_dedup PRIVATE serius_core gtest_main)
 
@@ -399,7 +407,6 @@ endif()
 if(SERIUS_EXPERIMENTAL_EVAL)
     gtest_discover_tests(test_eval)
 endif()
-gtest_discover_tests(test_batcher)
 gtest_discover_tests(test_dedup)
 gtest_discover_tests(test_red_team)
 gtest_discover_tests(test_mcp_client)
@@ -445,3 +452,4 @@ gtest_discover_tests(test_stress)
 gtest_discover_tests(test_hub_search)
 gtest_discover_tests(test_hub_downloader)
 gtest_discover_tests(test_hub_server)
+gtest_discover_tests(test_c_api)

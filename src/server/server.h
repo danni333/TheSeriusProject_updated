@@ -15,6 +15,7 @@
 #include "../common/defaults.h"
 #include "../safety/guardrails.h"
 #include "../tokenizer/bpe.h"
+#include "rate_limiter.h"
 
 namespace serius {
 namespace model {
@@ -34,6 +35,8 @@ namespace server {
 
 class InferenceMetrics;
 class LlamaGenScheduler;
+struct CompletionBatchSpec;
+struct GenerationResult;
 
 struct ServerConfig
 {
@@ -79,6 +82,16 @@ struct ServerConfig
     size_t max_waiting = 64;
     /// Default per-slot generation timeout in milliseconds (0 = unlimited).
     uint64_t slot_timeout_ms = 0;
+
+    /// Optional API keys protecting /v1/* HTTP endpoints and WebSocket upgrades
+    /// (Bearer token or X-API-Key). Empty = open mode (also reads SERIUS_API_KEY
+    /// comma-separated when empty).
+    std::vector<std::string> api_keys;
+    /// Optional per-client token-bucket rate limit (requests/sec) for /v1/* and WS.
+    /// 0 = disabled (also reads SERIUS_RATE_LIMIT_RPS when 0).
+    double rate_limit_rps = 0.0;
+    /// Max burst tokens for the rate limiter (0 = ceil(rate_limit_rps)).
+    size_t rate_limit_burst = 0;
 
     /// Experimental RAG (requires SERIUS_EXPERIMENTAL_RAG=ON): enables the
     /// /v1/rag/* endpoints and per-request "rag" retrieval in
@@ -185,7 +198,8 @@ class Server
     void handle_ws_connection(int client_fd);
     /// client_fd is the raw socket value widened to uintptr_t (SOCKET is
     /// pointer-sized on Win64).
-    void handle_ws_request(uintptr_t client_fd, const std::string &body_str);
+    void handle_ws_request(uintptr_t client_fd, const std::string &body_str, const std::string &rate_key);
+    bool check_api_key_value(const std::string &presented) const;
 
     /// Resolve a requested model name to a registry entry.
     /// Empty/"default-ish" names fall back to model_name_ then the first
@@ -206,6 +220,9 @@ class Server
     /// Create the continuous-batching scheduler for a freshly loaded
     /// LLaMA model when config_.max_batch > 1.
     void maybe_create_gen_scheduler(LoadedModel &entry);
+    std::vector<GenerationResult> execute_completion_batch(const CompletionBatchSpec &spec, int &http_status,
+                                                           std::string &err_json);
+    void stream_completion_batch(const CompletionBatchSpec &spec, httplib::DataSink &sink);
 
     uint16_t port_;
     std::string host_;
@@ -231,6 +248,8 @@ class Server
     /// Registry name of the most recent successful load_model() call.
     std::string last_loaded_name_;
     std::unique_ptr<InferenceMetrics> metrics_;
+    std::vector<std::string> effective_api_keys_;
+    std::unique_ptr<TokenBucketLimiter> rate_limiter_;
 #ifdef SERIUS_EXPERIMENTAL_RAG
     /// RAG retriever, created in setup_routes() when config_.rag_enabled.
     /// rag_mutex_ serializes access: the injected embedder may not be

@@ -182,7 +182,16 @@ int cmd_chat(int argc, char **argv)
     model::LLaMAModel &model = *loaded->model;
     BPETokenizer &tokenizer = loaded->tokenizer;
 
-    bool is_chatml = (tokenizer.get_id("<|im_start|>") != BPETokenizer::UNK_ID);
+    const bool is_chatml = (tokenizer.get_id("<|im_start|>") != BPETokenizer::UNK_ID);
+    const std::string custom_user_marker = "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>";
+    const std::string custom_assistant_marker = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+    const std::string custom_end_marker =
+        "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>";
+    const std::string &chat_template = tokenizer.chat_template();
+    const bool uses_qwen_moe_template =
+        chat_template.find(custom_user_marker) != std::string::npos &&
+        chat_template.find(custom_assistant_marker) != std::string::npos &&
+        chat_template.find(custom_end_marker) != std::string::npos;
 
     infer::Sampler sampler(temperature, top_k, top_p, seed);
 
@@ -229,7 +238,10 @@ int cmd_chat(int argc, char **argv)
 
     auto run_turn = [&](const std::string &user_input) {
         std::string prompt_text = user_input;
-        if (is_chatml && !raw_mode) {
+        if (uses_qwen_moe_template && !raw_mode) {
+            prompt_text = tokenizer.get_token(tokenizer.bos_id()) + system_prompt + custom_user_marker + user_input +
+                          custom_assistant_marker;
+        } else if (is_chatml && !raw_mode) {
             prompt_text = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n<|im_start|>user\n" + user_input +
                           "<|im_end|>\n<|im_start|>assistant\n";
         }
@@ -357,7 +369,7 @@ int cmd_chat(int argc, char **argv)
             // stop strings must only apply to non-ChatML models.
             if ((!is_chatml && (next_id == static_cast<int>(BPETokenizer::EOS_ID) || tok_str == "<|endoftext|>" ||
                                 tok_str == "</s>")) ||
-                tok_str == "<|im_end|>") {
+                tok_str == "<|im_end|>" || (uses_qwen_moe_template && tok_str == custom_end_marker)) {
                 break;
             }
 

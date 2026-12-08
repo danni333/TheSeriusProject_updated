@@ -65,6 +65,18 @@ void llama_decode_graphs_enable()
                                                              std::memory_order_relaxed)) {
     }
 }
+// Live continuous-batching schedulers. With >=2 schedulers (multi-model
+// serving), single-slot decodes on different models would ping-pong the
+// process-global graph context (destroy+recapture per step) — graphs stay
+// off, matching the old blanket-disable behaviour. With 0-1 schedulers the
+// graph is safe: one scheduler decodes on its own thread, and m==1 steps
+// reuse the same KVCache until it finishes.
+static std::atomic<int> g_decode_schedulers{0};
+void llama_decode_scheduler_enter() { g_decode_schedulers.fetch_add(1, std::memory_order_relaxed); }
+void llama_decode_scheduler_leave()
+{
+    g_decode_schedulers.fetch_sub(1, std::memory_order_relaxed);
+}
 // Non-empty env check: getenv_s on MSVC, getenv elsewhere.
 [[maybe_unused]] static bool env_nonempty(const char *name)
 {
@@ -77,7 +89,8 @@ void llama_decode_graphs_enable()
 #endif
 }
 static bool graphs_disabled() {
-    return env_nonempty("SERIUS_NO_GRAPH") || llama_decode_graphs_disabled();
+    return env_nonempty("SERIUS_NO_GRAPH") || llama_decode_graphs_disabled() ||
+           g_decode_schedulers.load(std::memory_order_relaxed) >= 2;
 }
 
 [[maybe_unused]] static size_t get_dtype_size(hal::DType dtype)
@@ -441,6 +454,10 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
 
     const bool prof_p = env_nonempty("SERIUS_PROF");
     auto pt_now = [] {
+        // CUDA work is queued asynchronously: without a sync each segment
+        // timer only measures host enqueue time and the whole GPU backlog
+        // lands inside whichever segment happens to synchronize next.
+        cudaDeviceSynchronize();
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
     const double pt0 = prof_p ? pt_now() : 0.0;
@@ -554,6 +571,7 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
     const double pt_mask = prof_p ? pt_now() : 0.0;
 
     double acc_proj = 0, acc_attn = 0, acc_mlp = 0;
+    double ap_prep = 0, ap_qk = 0, ap_sm = 0, ap_pv = 0, ap_o = 0, ap_gu = 0, ap_down = 0;
 
     // Interpretability hooks (activation_hook.h): opt-in per-layer D2H
     // copies. Fetched once — toggling hooks mid-forward is unsupported.
@@ -579,102 +597,213 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
         hal::rmsnorm_mixed(normed_buf.raw_data_gpu(), hidden_states_gpu.raw_data_gpu(),
                            blk->input_layernorm_weight->data.raw_data_gpu(), hidden, seq_len, eps, dtype);
         normed_buf.mark_dirty(Tensor::DataLocation::GPU);
-        if (qpf) {
-            // Quantized prefill: dequant qkv_w -> [in,out] -> fused GEMM.
-            quant_prefill_gemm(blk->qkv_w, normed_buf, qkv_buf, dtype, qps);
-            split_qkv_f16(query_buf.raw_data_gpu(), key_buf.raw_data_gpu(), value_buf.raw_data_gpu(),
-                          qkv_buf.raw_data_gpu(), seq_len, hidden + 2 * kv_dim, hidden, kv_dim);
-        } else if (fpw && fpw->fused[layer_idx]) {
-            // One fused GEMM {seq,in}x{in,hidden+2kv} then split q|k|v columns.
-            core::blas::matmul(normed_buf, fpw->qkv[layer_idx], qkv_buf);
-            split_qkv_f16(query_buf.raw_data_gpu(), key_buf.raw_data_gpu(), value_buf.raw_data_gpu(),
-                          qkv_buf.raw_data_gpu(), seq_len, hidden + 2 * kv_dim, hidden, kv_dim);
-        } else {
-            core::blas::matmul(normed_buf, blk->q_proj->data, query_buf);
-            core::blas::matmul(normed_buf, blk->k_proj->data, key_buf);
-            core::blas::matmul(normed_buf, blk->v_proj->data, value_buf);
-        }
-        if (blk->q_bias) {
-            hal::add_row_bias(query_buf.raw_data_gpu(), blk->q_bias->data.raw_data_gpu(), seq_len, hidden, dtype);
-        }
-        if (blk->k_bias) {
-            hal::add_row_bias(key_buf.raw_data_gpu(), blk->k_bias->data.raw_data_gpu(), seq_len, kv_dim, dtype);
-        }
-        if (blk->v_bias) {
-            hal::add_row_bias(value_buf.raw_data_gpu(), blk->v_bias->data.raw_data_gpu(), seq_len, kv_dim, dtype);
-        }
-        hal::rope(query_buf.raw_data_gpu(), head_dim, seq_len, n_heads, rope_base, (int)pos_begin, dtype);
-        hal::rope(key_buf.raw_data_gpu(), head_dim, seq_len, n_kv_heads, rope_base, (int)pos_begin, dtype);
-        query_buf.mark_dirty(Tensor::DataLocation::GPU);
-        key_buf.mark_dirty(Tensor::DataLocation::GPU);
+        // Fused [Q|K|V] GEMM output layout: when the qkv weight is a single
+        // fused quant/dense tensor we keep qkv_buf {seq, hidden+2kv} and let
+        // downstream kernels read strided column blocks — no extract_cols
+        // splits, no separate q/k/v buffers. Requires FP16 (qkv_prepare_f16)
+        // and an attention layout we can express (MHA or divisible GQA).
+        static const bool no_fused_qkv = env_nonempty("SERIUS_NO_FUSED_QKV");
+        static const bool no_gqa_bcast = env_nonempty("SERIUS_NO_GQA_BCAST");
+        const bool fused_qkv =
+            (qpf || (fpw != nullptr && fpw->fused[layer_idx])) && dtype == hal::DType::Float16;
+        const bool gqa_bcast = (n_kv_heads < n_heads) && (n_heads % n_kv_heads == 0) && !no_gqa_bcast;
+        const bool use_fused_qkv = !no_fused_qkv && fused_qkv && (gqa_bcast || n_kv_heads == n_heads);
         // Pre-scale Q by 1/sqrt(head_dim): keeps attention scores inside the
         // reduced-precision range (Qwen logits can exceed FP16 max otherwise).
         const float q_scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
-        if (dtype != hal::DType::Float32) {
-            hal::scale_inplace(query_buf.raw_data_gpu(), seq_len * hidden, q_scale, dtype);
+        if (use_fused_qkv) {
+            if (qpf) {
+                quant_prefill_gemm(blk->qkv_w, normed_buf, qkv_buf, dtype, qps);
+            } else {
+                core::blas::matmul(normed_buf, fpw->qkv[layer_idx], qkv_buf);
+            }
+            hal::qkv_prepare_f16(qkv_buf.raw_data_gpu(), seq_len, hidden, kv_dim, n_heads, n_kv_heads, head_dim,
+                                 rope_base, (int)pos_begin,
+                                 blk->q_bias ? blk->q_bias->data.raw_data_gpu() : nullptr,
+                                 blk->k_bias ? blk->k_bias->data.raw_data_gpu() : nullptr,
+                                 blk->v_bias ? blk->v_bias->data.raw_data_gpu() : nullptr, q_scale, 0);
+        } else {
+            if (qpf) {
+                // Quantized prefill: dequant qkv_w -> [in,out] -> fused GEMM.
+                quant_prefill_gemm(blk->qkv_w, normed_buf, qkv_buf, dtype, qps);
+                split_qkv_f16(query_buf.raw_data_gpu(), key_buf.raw_data_gpu(), value_buf.raw_data_gpu(),
+                              qkv_buf.raw_data_gpu(), seq_len, hidden + 2 * kv_dim, hidden, kv_dim);
+            } else if (fpw && fpw->fused[layer_idx]) {
+                // One fused GEMM {seq,in}x{in,hidden+2kv} then split q|k|v columns.
+                core::blas::matmul(normed_buf, fpw->qkv[layer_idx], qkv_buf);
+                split_qkv_f16(query_buf.raw_data_gpu(), key_buf.raw_data_gpu(), value_buf.raw_data_gpu(),
+                              qkv_buf.raw_data_gpu(), seq_len, hidden + 2 * kv_dim, hidden, kv_dim);
+            } else {
+                core::blas::matmul(normed_buf, blk->q_proj->data, query_buf);
+                core::blas::matmul(normed_buf, blk->k_proj->data, key_buf);
+                core::blas::matmul(normed_buf, blk->v_proj->data, value_buf);
+            }
+            if (blk->q_bias) {
+                hal::add_row_bias(query_buf.raw_data_gpu(), blk->q_bias->data.raw_data_gpu(), seq_len, hidden,
+                                  dtype);
+            }
+            if (blk->k_bias) {
+                hal::add_row_bias(key_buf.raw_data_gpu(), blk->k_bias->data.raw_data_gpu(), seq_len, kv_dim, dtype);
+            }
+            if (blk->v_bias) {
+                hal::add_row_bias(value_buf.raw_data_gpu(), blk->v_bias->data.raw_data_gpu(), seq_len, kv_dim,
+                                  dtype);
+            }
+            hal::rope(query_buf.raw_data_gpu(), head_dim, seq_len, n_heads, rope_base, (int)pos_begin, dtype);
+            hal::rope(key_buf.raw_data_gpu(), head_dim, seq_len, n_kv_heads, rope_base, (int)pos_begin, dtype);
+            query_buf.mark_dirty(Tensor::DataLocation::GPU);
+            key_buf.mark_dirty(Tensor::DataLocation::GPU);
+            if (dtype != hal::DType::Float32) {
+                hal::scale_inplace(query_buf.raw_data_gpu(), seq_len * hidden, q_scale, dtype);
+            }
         }
         const double seg1 = prof_p ? pt_now() : 0.0;
 
+        const double ap_t0 = prof_p ? pt_now() : 0.0;
         if (cache) {
             KVCacheLayer &cl = cache->layers[layer_idx];
-            size_t bytes = seq_len * kv_dim * get_dtype_size(dtype);
-            CHECK_CUDA(cudaMemcpyAsync((char *)cl.k.raw_data_gpu() + cl.current_len * kv_dim * get_dtype_size(dtype),
-                                       key_buf.raw_data_gpu(), bytes, cudaMemcpyDeviceToDevice, 0));
-            CHECK_CUDA(cudaMemcpyAsync((char *)cl.v.raw_data_gpu() + cl.current_len * kv_dim * get_dtype_size(dtype),
-                                       value_buf.raw_data_gpu(), bytes, cudaMemcpyDeviceToDevice, 0));
+            const size_t esz = get_dtype_size(dtype);
+            char *k_dst = static_cast<char *>(cl.k.raw_data_gpu()) + cl.current_len * kv_dim * esz;
+            char *v_dst = static_cast<char *>(cl.v.raw_data_gpu()) + cl.current_len * kv_dim * esz;
+            if (use_fused_qkv) {
+                // K/V are strided column blocks inside qkv_buf: copy each
+                // {seq, kv_dim} row block with pitched 2D copies.
+                const char *qkv = static_cast<const char *>(qkv_buf.raw_data_gpu());
+                const size_t src_pitch = (hidden + 2 * kv_dim) * esz;
+                const size_t width = kv_dim * esz;
+                CHECK_CUDA(cudaMemcpy2DAsync(k_dst, width, qkv + hidden * esz, src_pitch, width, seq_len,
+                                             cudaMemcpyDeviceToDevice, 0));
+                CHECK_CUDA(cudaMemcpy2DAsync(v_dst, width, qkv + (hidden + kv_dim) * esz, src_pitch, width, seq_len,
+                                             cudaMemcpyDeviceToDevice, 0));
+            } else {
+                size_t bytes = seq_len * kv_dim * esz;
+                CHECK_CUDA(cudaMemcpyAsync(k_dst, key_buf.raw_data_gpu(), bytes, cudaMemcpyDeviceToDevice, 0));
+                CHECK_CUDA(cudaMemcpyAsync(v_dst, value_buf.raw_data_gpu(), bytes, cudaMemcpyDeviceToDevice, 0));
+            }
             cl.current_len += seq_len;
         }
+        const double ap_t1 = prof_p ? pt_now() : 0.0;
 
         // Attention with persistent scratch: transpose+contiguous chains are
         // replaced by copy_layout into preallocated buffers (no per-layer
         // Tensor churn / host memset). seq_k is the K/V row count: seq_len
         // for a fresh prefill, kv_total when continuing a cached prefix.
         const size_t seq_k = chunked_attn ? kv_total : seq_len;
-        {
-            // Q: {seq, n_heads, hd} -> {n_heads, seq, hd} in q_hs_buf
-            Tensor qv = query_buf.reshape({seq_len, n_heads, head_dim}).transpose(0, 1);
-            hal::copy_layout(q_hs_buf.raw_data_gpu(), qv.raw_data_gpu(), qv.shape().data(), qv.strides().data(),
-                             qv.ndim(), dtype);
-
-            // K/V: expand GQA into {seq_k, n_heads, hd} rep buffers, then copy
-            // to the {n_heads, seq_k, hd} (v) and {n_heads, hd, seq_k} (k)
-            // layouts the batched GEMMs expect. seq_k is seq_len for a fresh
-            // prefill; for a chunked continuation the K/V written to the
-            // per-layer cache above already cover all kv_total rows, so the
-            // source is the cache itself (prefix + new block contiguous).
-            void *k_src = chunked_attn ? cache->layers[layer_idx].k.raw_data_gpu() : key_buf.raw_data_gpu();
-            void *v_src = chunked_attn ? cache->layers[layer_idx].v.raw_data_gpu() : value_buf.raw_data_gpu();
-            if (n_kv_heads < n_heads) {
-                hal::repeat_kv(k_rep_buf.raw_data_gpu(), k_src, seq_k, n_heads, n_kv_heads, head_dim, dtype);
-                hal::repeat_kv(v_rep_buf.raw_data_gpu(), v_src, seq_k, n_heads, n_kv_heads, head_dim, dtype);
-                Tensor kt = k_rep_buf.transpose(0, 1);  // {nh, seq_k, hd}
-                Tensor vt = v_rep_buf.transpose(0, 1);
-                hal::copy_layout(v_hs_buf.raw_data_gpu(), vt.raw_data_gpu(), vt.shape().data(), vt.strides().data(),
-                                 vt.ndim(), dtype);
-                Tensor ktt = kt.transpose(1, 2);  // {nh, hd, seq_k}
-                hal::copy_layout(kT_buf.raw_data_gpu(), ktt.raw_data_gpu(), ktt.shape().data(), ktt.strides().data(),
-                                 ktt.ndim(), dtype);
+        const size_t esz_attn = get_dtype_size(dtype);
+        // Source descriptors for Q/K/V: {base, row_stride_elems, col_off_elems,
+        // n_rows}. row_stride is the distance between consecutive sequence
+        // rows in the source (hidden+2kv for the fused qkv_buf, kv_dim for
+        // the dedicated k/v buffers and the KV cache).
+        const void *q_base = nullptr;
+        const void *k_base = nullptr;
+        const void *v_base = nullptr;
+        size_t q_row_stride = 0, k_row_stride = 0, v_row_stride = 0;
+        size_t k_col = 0, v_col = 0;
+        if (use_fused_qkv) {
+            q_base = qkv_buf.raw_data_gpu();
+            q_row_stride = hidden + 2 * kv_dim;
+            if (chunked_attn) {
+                // New K/V rows were written into the per-layer cache above;
+                // attention covers the whole cached prefix.
+                k_base = cache->layers[layer_idx].k.raw_data_gpu();
+                v_base = cache->layers[layer_idx].v.raw_data_gpu();
+                k_row_stride = v_row_stride = kv_dim;
+                k_col = v_col = 0;
             } else {
-                Tensor ks = chunked_attn ? Tensor::gpu_view(k_src, {seq_k, n_heads, head_dim}, dtype)
-                                         : key_buf.reshape({seq_len, n_heads, head_dim});
-                Tensor vs = chunked_attn ? Tensor::gpu_view(v_src, {seq_k, n_heads, head_dim}, dtype)
-                                         : value_buf.reshape({seq_len, n_heads, head_dim});
-                Tensor kt = ks.transpose(0, 1);
-                Tensor vt = vs.transpose(0, 1);
-                hal::copy_layout(v_hs_buf.raw_data_gpu(), vt.raw_data_gpu(), vt.shape().data(), vt.strides().data(),
-                                 vt.ndim(), dtype);
-                Tensor ktt = kt.transpose(1, 2);
-                hal::copy_layout(kT_buf.raw_data_gpu(), ktt.raw_data_gpu(), ktt.shape().data(), ktt.strides().data(),
-                                 ktt.ndim(), dtype);
+                k_base = qkv_buf.raw_data_gpu();
+                v_base = qkv_buf.raw_data_gpu();
+                k_row_stride = v_row_stride = hidden + 2 * kv_dim;
+                k_col = hidden;
+                v_col = hidden + kv_dim;
+            }
+        } else {
+            q_base = query_buf.raw_data_gpu();
+            q_row_stride = hidden;
+            if (chunked_attn) {
+                k_base = cache->layers[layer_idx].k.raw_data_gpu();
+                v_base = cache->layers[layer_idx].v.raw_data_gpu();
+                k_row_stride = v_row_stride = kv_dim;
+                k_col = v_col = 0;
+            } else {
+                k_base = key_buf.raw_data_gpu();
+                v_base = value_buf.raw_data_gpu();
+                k_row_stride = v_row_stride = kv_dim;
+                k_col = v_col = 0;
             }
         }
 
+        if (use_fused_qkv || n_kv_heads == n_heads || gqa_bcast) {
+            // Q: {seq, n_heads, hd} -> {n_heads, seq, hd} in q_hs_buf.
+            // Element (h,s,d) of the dst maps to src s*row_stride + h*hd + d.
+            {
+                const size_t qs_shape[3] = {n_heads, seq_len, head_dim};
+                const size_t qs_strides[3] = {head_dim, q_row_stride, 1};
+                hal::copy_layout(q_hs_buf.raw_data_gpu(), q_base, qs_shape, qs_strides, 3, dtype);
+            }
+            // K -> kT_buf {n_kv, hd, seq_k}: dst (kv,dd,s) -> src s*rs + kv*hd + dd.
+            {
+                const size_t ks_shape[3] = {n_kv_heads, head_dim, seq_k};
+                const size_t ks_strides[3] = {head_dim, 1, k_row_stride};
+                hal::copy_layout(kT_buf.raw_data_gpu(),
+                                 static_cast<const char *>(k_base) + k_col * esz_attn, ks_shape, ks_strides, 3,
+                                 dtype);
+            }
+            // V -> v_hs_buf {n_kv, seq_k, hd}: dst (kv,s,d) -> src s*rs + kv*hd + d.
+            {
+                const size_t vs_shape[3] = {n_kv_heads, seq_k, head_dim};
+                const size_t vs_strides[3] = {head_dim, v_row_stride, 1};
+                hal::copy_layout(v_hs_buf.raw_data_gpu(),
+                                 static_cast<const char *>(v_base) + v_col * esz_attn, vs_shape, vs_strides, 3,
+                                 dtype);
+            }
+        } else {
+            // Non-divisible GQA fallback: materialize the strided sources into
+            // the legacy repeat_kv path (rare; correctness over speed).
+            hal::repeat_kv(k_rep_buf.raw_data_gpu(),
+                           static_cast<const char *>(k_base) + k_col * esz_attn, seq_k, n_heads, n_kv_heads,
+                           head_dim, dtype);
+            hal::repeat_kv(v_rep_buf.raw_data_gpu(),
+                           static_cast<const char *>(v_base) + v_col * esz_attn, seq_k, n_heads, n_kv_heads,
+                           head_dim, dtype);
+            Tensor kt = k_rep_buf.transpose(0, 1);  // {nh, seq_k, hd}
+            Tensor vt = v_rep_buf.transpose(0, 1);
+            hal::copy_layout(v_hs_buf.raw_data_gpu(), vt.raw_data_gpu(), vt.shape().data(), vt.strides().data(),
+                             vt.ndim(), dtype);
+            Tensor ktt = kt.transpose(1, 2);  // {nh, hd, seq_k}
+            hal::copy_layout(kT_buf.raw_data_gpu(), ktt.raw_data_gpu(), ktt.shape().data(), ktt.strides().data(),
+                             ktt.ndim(), dtype);
+            // Q transpose for the legacy path (query_buf is always contiguous
+            // here — the fused layout never reaches this branch).
+            Tensor qv = query_buf.reshape({seq_len, n_heads, head_dim}).transpose(0, 1);
+            hal::copy_layout(q_hs_buf.raw_data_gpu(), qv.raw_data_gpu(), qv.shape().data(), qv.strides().data(),
+                             qv.ndim(), dtype);
+        }
+
+        const double ap_t2 = prof_p ? pt_now() : 0.0;
+        ap_prep += (ap_t1 - ap_t0) + (ap_t2 - ap_t1);  // KV write + layout copies
         float scale = (dtype == hal::DType::Float32) ? (1.0F / std::sqrt(static_cast<float>(head_dim))) : 1.0F;
-        {
+        if (!gqa_bcast) {
+            // MHA or non-divisible-GQA fallback: single batched GEMM over all
+            // n_heads (kT_buf/v_hs_buf hold n_heads entries in both cases).
             Tensor q_t = Tensor::gpu_view(q_hs_buf.raw_data_gpu(), {n_heads, seq_len, head_dim}, dtype);
             Tensor kT_t = Tensor::gpu_view(kT_buf.raw_data_gpu(), {n_heads, head_dim, seq_k}, dtype);
             core::blas::batched_matmul(q_t, kT_t, scores);
+        } else {
+            // Divisible GQA without materializing repeats: query-head groups
+            // are contiguous in q_hs_buf, so {nh, seq, hd} viewed as
+            // {nkv, gqa*seq, hd} gives one batched GEMM per KV head with a
+            // plain 2D B. scores {nh,seq,seq_k} is memory-identical to
+            // {nkv, gqa*seq, seq_k}.
+            const size_t gqa = n_heads / n_kv_heads;
+            Tensor q_t = Tensor::gpu_view(q_hs_buf.raw_data_gpu(),
+                                          {n_kv_heads, gqa * seq_len, head_dim}, dtype);
+            Tensor kT_t = Tensor::gpu_view(kT_buf.raw_data_gpu(), {n_kv_heads, head_dim, seq_k}, dtype);
+            Tensor s_t = Tensor::gpu_view(scores.raw_data_gpu(),
+                                          {n_kv_heads, gqa * seq_len, seq_k}, dtype);
+            core::blas::batched_matmul(q_t, kT_t, s_t);
         }
+        const double ap_t3 = prof_p ? pt_now() : 0.0;
+        ap_qk += ap_t3 - ap_t2;
         if (chunked_attn) {
             // Query row q attends keys [0, pos_begin + q]: the whole cached
             // prefix plus the causal part of the new block.
@@ -683,6 +812,8 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
             // mask=nullptr → the kernel applies causal masking (i > q_idx) itself.
             hal::fused_masked_softmax(scores.raw_data_gpu(), nullptr, n_heads, seq_len, seq_k, dtype, scale);
         }
+        const double ap_t4 = prof_p ? pt_now() : 0.0;
+        ap_sm += ap_t4 - ap_t3;
 
         // The attention_row hook assumes a square {seq, seq} score matrix;
         // chunked prefill produces {seq, kv_total} — skip it there.
@@ -700,44 +831,80 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
         }
 
         {
-            Tensor v_t = Tensor::gpu_view(v_hs_buf.raw_data_gpu(), {n_heads, seq_k, head_dim}, dtype);
-            Tensor ctx_t = Tensor::gpu_view(ctx_hs_buf.raw_data_gpu(), {n_heads, seq_len, head_dim}, dtype);
-            core::blas::batched_matmul(scores, v_t, ctx_t);
+            if (!gqa_bcast) {
+                Tensor v_t = Tensor::gpu_view(v_hs_buf.raw_data_gpu(), {n_heads, seq_k, head_dim}, dtype);
+                Tensor ctx_t = Tensor::gpu_view(ctx_hs_buf.raw_data_gpu(), {n_heads, seq_len, head_dim}, dtype);
+                core::blas::batched_matmul(scores, v_t, ctx_t);
+            } else {
+                // GQA: scores {nkv, gqa*seq, seq_k} @ v {nkv, seq_k, hd}
+                // -> ctx {nkv, gqa*seq, hd} == {nh, seq, hd} flat.
+                const size_t gqa = n_heads / n_kv_heads;
+                Tensor s_t = Tensor::gpu_view(scores.raw_data_gpu(),
+                                              {n_kv_heads, gqa * seq_len, seq_k}, dtype);
+                Tensor v_t = Tensor::gpu_view(v_hs_buf.raw_data_gpu(), {n_kv_heads, seq_k, head_dim}, dtype);
+                Tensor c_t = Tensor::gpu_view(ctx_hs_buf.raw_data_gpu(),
+                                              {n_kv_heads, gqa * seq_len, head_dim}, dtype);
+                core::blas::batched_matmul(s_t, v_t, c_t);
+            }
             // context {nh, seq, hd} -> attention_out {seq, hidden}
             Tensor cv = ctx_hs_buf.transpose(0, 1);
             hal::copy_layout(attention_out.raw_data_gpu(), cv.raw_data_gpu(), cv.shape().data(), cv.strides().data(),
                              cv.ndim(), dtype);
         }
         attention_out.mark_dirty(Tensor::DataLocation::GPU);
+        const double ap_t5 = prof_p ? pt_now() : 0.0;
+        ap_pv += ap_t5 - ap_t4;
         const double seg2 = prof_p ? pt_now() : 0.0;
+        const double am_t0 = prof_p ? pt_now() : 0.0;
         if (qpf) {
             quant_prefill_gemm(blk->o_w, attention_out, mlp_down, dtype, qps);
         } else {
             core::blas::matmul(attention_out, blk->o_proj->data, mlp_down);
         }
+        const double am_t1 = prof_p ? pt_now() : 0.0;
+        ap_o += am_t1 - am_t0;
         hal::add_inplace_mixed(hidden_states_gpu.raw_data_gpu(), mlp_down.raw_data_gpu(), seq_len * hidden,
                                stream_dtype, dtype);
         hidden_states_gpu.mark_dirty(Tensor::DataLocation::GPU);
         hal::rmsnorm_mixed(normed_buf.raw_data_gpu(), hidden_states_gpu.raw_data_gpu(),
                            blk->post_attention_layernorm_weight->data.raw_data_gpu(), hidden, seq_len, eps, dtype);
         normed_buf.mark_dirty(Tensor::DataLocation::GPU);
-        if (qpf) {
-            quant_prefill_gemm(blk->gate_up_w, normed_buf, gu_buf, dtype, qps);
-            split_gu_f16(mlp_gate.raw_data_gpu(), mlp_up.raw_data_gpu(), gu_buf.raw_data_gpu(), seq_len, inter);
-        } else if (fpw && fpw->fused[layer_idx]) {
-            core::blas::matmul(normed_buf, fpw->gu[layer_idx], gu_buf);
-            split_gu_f16(mlp_gate.raw_data_gpu(), mlp_up.raw_data_gpu(), gu_buf.raw_data_gpu(), seq_len, inter);
+        const bool fused_gu = (qpf || (fpw != nullptr && fpw->fused[layer_idx])) && dtype == hal::DType::Float16;
+        if (fused_gu) {
+            if (qpf) {
+                quant_prefill_gemm(blk->gate_up_w, normed_buf, gu_buf, dtype, qps);
+            } else {
+                core::blas::matmul(normed_buf, fpw->gu[layer_idx], gu_buf);
+            }
+            // gu_buf {seq, 2*inter} [gate|up] -> mlp_gate {seq, inter} in one
+            // launch (replaces split_gu x2 + swiglu).
+            hal::swiglu_rows(mlp_gate.raw_data_gpu(), gu_buf.raw_data_gpu(), seq_len, inter, dtype);
         } else {
-            core::blas::matmul(normed_buf, blk->gate_proj->data, mlp_gate);
-            core::blas::matmul(normed_buf, blk->up_proj->data, mlp_up);
+            if (qpf) {
+                quant_prefill_gemm(blk->gate_up_w, normed_buf, gu_buf, dtype, qps);
+                split_gu_f16(mlp_gate.raw_data_gpu(), mlp_up.raw_data_gpu(), gu_buf.raw_data_gpu(), seq_len,
+                              inter);
+            } else if (fpw && fpw->fused[layer_idx]) {
+                core::blas::matmul(normed_buf, fpw->gu[layer_idx], gu_buf);
+                split_gu_f16(mlp_gate.raw_data_gpu(), mlp_up.raw_data_gpu(), gu_buf.raw_data_gpu(), seq_len,
+                              inter);
+            } else {
+                core::blas::matmul(normed_buf, blk->gate_proj->data, mlp_gate);
+                core::blas::matmul(normed_buf, blk->up_proj->data, mlp_up);
+            }
+            hal::swiglu(mlp_gate.raw_data_gpu(), mlp_gate.raw_data_gpu(), mlp_up.raw_data_gpu(), seq_len * inter,
+                        dtype);
         }
-        hal::swiglu(mlp_gate.raw_data_gpu(), mlp_gate.raw_data_gpu(), mlp_up.raw_data_gpu(), seq_len * inter, dtype);
+        const double am_t2 = prof_p ? pt_now() : 0.0;
+        ap_gu += am_t2 - am_t1;
         mlp_gate.mark_dirty(Tensor::DataLocation::GPU);
         if (qpf) {
             quant_prefill_gemm(blk->down_w, mlp_gate, mlp_down, dtype, qps);
         } else {
             core::blas::matmul(mlp_gate, blk->down_proj->data, mlp_down);
         }
+        const double am_t3 = prof_p ? pt_now() : 0.0;
+        ap_down += am_t3 - am_t2;
         hal::add_inplace_mixed(hidden_states_gpu.raw_data_gpu(), mlp_down.raw_data_gpu(), seq_len * hidden,
                                stream_dtype, dtype);
         hidden_states_gpu.mark_dirty(Tensor::DataLocation::GPU);
@@ -755,9 +922,12 @@ static Tensor llama_forward_cuda_impl(const model::LLaMAModel &model, const Tens
         }
     }
     if (prof_p)
-        std::fprintf(stderr, "[prefillprof] proj=%.1fms attn=%.1fms mlp=%.1fms cache=%.1fms mask=%.1fms\n",
+        std::fprintf(stderr,
+                     "[prefillprof] proj=%.1fms attn=%.1fms mlp=%.1fms cache=%.1fms mask=%.1fms\n"
+                     "[prefillprof]   attn: prep=%.1f qk=%.1f softmax=%.1f pv=%.1f | mlp: o=%.1f gu(+norm)=%.1f down=%.1f\n",
                      acc_proj * 1e3, acc_attn * 1e3, acc_mlp * 1e3, (pt_cache - pt_loop0) * 1e3,
-                     (pt_mask - pt_cache) * 1e3);
+                     (pt_mask - pt_cache) * 1e3, ap_prep * 1e3, ap_qk * 1e3, ap_sm * 1e3, ap_pv * 1e3, ap_o * 1e3,
+                     ap_gu * 1e3, ap_down * 1e3);
     const double pt_loop1 = prof_p ? pt_now() : 0.0;
 
     // Partial offload: hand the FP32 residual stream for every prompt

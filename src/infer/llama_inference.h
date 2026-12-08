@@ -138,6 +138,12 @@ void llama_set_decode_no_graph(bool disabled);
 bool llama_decode_graphs_disabled();
 void llama_decode_graphs_disable();
 void llama_decode_graphs_enable();
+/// Register/unregister a live continuous-batching scheduler. While >=2
+/// schedulers exist, CUDA decode graphs are force-disabled (the process-global
+/// graph context would thrash across models/caches); with 0-1 schedulers the
+/// single-slot decode path may use graphs. No-ops on non-CUDA builds.
+void llama_decode_scheduler_enter();
+void llama_decode_scheduler_leave();
 
 /// Offload a LLaMA model to the GPU: FP16 weights, transposed lm_head copies,
 /// packed quantized weights upload, and cuBLAS/prefill warmup.

@@ -15,6 +15,7 @@
 #include "tensor/tensor.h"
 #include "blas/blas.h"
 #include "hal/device.h"
+#include "quant/conversions.h"
 
 using namespace serius;
 using core::Tensor;
@@ -80,6 +81,16 @@ static std::vector<float> last_position_logits(const Tensor &t)
     const size_t base = (rows - 1) * vocab;
     for (size_t v = 0; v < vocab; ++v) { out[v] = t[base + v]; }
     return out;
+}
+
+static float kv_cache_value(const KVCacheLayer &layer, bool is_key, size_t index)
+{
+    const Tensor &fp32 = is_key ? layer.k : layer.v;
+    if (fp32.size() > index) {
+        return fp32[index];
+    }
+    const auto &fp16 = is_key ? layer.k16 : layer.v16;
+    return quant::half_to_float(fp16[index]);
 }
 
 TEST_F(LLaMAInferenceCUDATest, PrefillParity) {
@@ -188,9 +199,16 @@ TEST_F(LLaMAInferenceCUDATest, SingleTokenWithKVCacheParity) {
         // Only check up to pos+1
         size_t head_dim = cfg.hidden_size / cfg.num_attention_heads;
         size_t kv_dim = cfg.num_key_value_heads * head_dim;
+        const size_t cache_elems = (pos + 1) * kv_dim;
+        ASSERT_TRUE(cl.k.size() >= cache_elems || cl.k16.size() >= cache_elems);
+        ASSERT_TRUE(cl.v.size() >= cache_elems || cl.v16.size() >= cache_elems);
+        ASSERT_TRUE(gl.k.size() >= cache_elems || gl.k16.size() >= cache_elems);
+        ASSERT_TRUE(gl.v.size() >= cache_elems || gl.v16.size() >= cache_elems);
         for (size_t i = 0; i < (pos + 1) * kv_dim; ++i) {
-            EXPECT_NEAR(cl.k[i], gl.k[i], 0.05f) << "layer " << l << " k idx " << i;
-            EXPECT_NEAR(cl.v[i], gl.v[i], 0.05f) << "layer " << l << " v idx " << i;
+            EXPECT_NEAR(kv_cache_value(cl, true, i), kv_cache_value(gl, true, i), 0.05f)
+                << "layer " << l << " k idx " << i;
+            EXPECT_NEAR(kv_cache_value(cl, false, i), kv_cache_value(gl, false, i), 0.05f)
+                << "layer " << l << " v idx " << i;
         }
     }
 }
@@ -357,16 +375,19 @@ TEST_F(LLaMAInferenceCUDATest, BatchedVsSequentialPrefill) {
 
     // Compare K cache layer 0, position 5 (mid-sequence).
     const size_t kv_dim = cfg.num_key_value_heads * (cfg.hidden_size / cfg.num_attention_heads);
+    ASSERT_TRUE(seq_cache.layers[0].k.size() >= 6 * kv_dim ||
+                seq_cache.layers[0].k16.size() >= 6 * kv_dim);
+    ASSERT_TRUE(batch_cache.layers[0].k.size() >= 6 * kv_dim ||
+                batch_cache.layers[0].k16.size() >= 6 * kv_dim);
     double k_max_diff = 0.0;
     for (size_t d = 0; d < kv_dim; ++d) {
         k_max_diff = std::max(k_max_diff,
-            static_cast<double>(std::fabs(seq_cache.layers[0].k[5 * kv_dim + d] -
-                                          batch_cache.layers[0].k[5 * kv_dim + d])));
+            static_cast<double>(std::fabs(kv_cache_value(seq_cache.layers[0], true, 5 * kv_dim + d) -
+                                          kv_cache_value(batch_cache.layers[0], true, 5 * kv_dim + d))));
     }
     std::cerr << "[batched-vs-seq] K[0][5] max_diff=" << k_max_diff << "\n";
-    // Same math, same device, different traversal order: drift must stay at
-    // fp32 accumulation level (~1e-8 observed), not attention-scale.
-    EXPECT_LT(k_max_diff, 1e-4);
+    // The CPU cache is stored in FP16 by default; allow its rounding error.
+    EXPECT_LT(k_max_diff, 1e-3);
 
     // Compare last-row logits.
     double logit_max_diff = 0.0;

@@ -719,7 +719,7 @@ bool offload_llama_model_partial(model::LLaMAModel &model, size_t n_layers)
     // gpu_data. Releasing them saves ~0.5-1 B/param per GPU layer — the
     // difference between fitting and thrashing on large models.
     auto clear_qw_bytes = [](quant::QuantWeight &qw) {
-        std::vector<uint8_t>().swap(qw.bytes);
+        quant::QuantBytes().swap(qw.bytes);
     };
     for (size_t i = 0; i < n_layers; ++i) {
         auto &blk = model.layers()[i];

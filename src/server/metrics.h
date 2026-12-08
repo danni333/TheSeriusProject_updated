@@ -22,6 +22,7 @@ class InferenceMetrics
     void on_request_cancelled();
     void on_request_timed_out();
     void on_request_rejected();
+    void on_rate_limited();
 
     long long requests_total() const { return requests_total_.load(std::memory_order_relaxed); }
     long long tokens_generated() const { return tokens_generated_.load(std::memory_order_relaxed); }
@@ -31,6 +32,7 @@ class InferenceMetrics
     long long requests_cancelled() const { return requests_cancelled_total_.load(std::memory_order_relaxed); }
     long long requests_timed_out() const { return requests_timed_out_total_.load(std::memory_order_relaxed); }
     long long requests_rejected() const { return requests_rejected_total_.load(std::memory_order_relaxed); }
+    long long requests_rate_limited() const { return requests_rate_limited_total_.load(std::memory_order_relaxed); }
 
     /// Export all metrics in Prometheus exposition format.
     std::string prometheus_text() const;
@@ -44,6 +46,7 @@ class InferenceMetrics
     std::atomic<long long> requests_cancelled_total_{0};
     std::atomic<long long> requests_timed_out_total_{0};
     std::atomic<long long> requests_rejected_total_{0};
+    std::atomic<long long> requests_rate_limited_total_{0};
 };
 
 }  // namespace server

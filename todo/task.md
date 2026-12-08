@@ -165,3 +165,14 @@ Lavoro attivo per portare il progetto a prodotto reale — baseline e todo
 operativi in **[roadmap_prodotto_2026-11-23.md](roadmap_prodotto_2026-11-23.md)**.
 Priorità: CPU GEMV Q4_K, continuous batching, prefill GPU, packaging,
 stabilità test, parità API.
+
+## Roadmap "pronto per il cliente" (2026-12-06)
+
+Gap analysis commerciali (client-readiness) e piano d'azione in
+**[roadmap_cliente_2026-12-06.md](roadmap_cliente_2026-12-06.md)**.
+Fasi: A) performance CPU, B) serving serio (batching GPU misurato,
+Prometheus, parità OpenAI, auth, distributed launcher), C) copertura
+modelli (Mistral/MoE GGUF), D) maturità release (v0.1.0, binding,
+semver), E) commerciale (OpenSSL hub, licensing, benchmark CI).
+Richiede decisioni del proprietario: target GPU vs CPU, architetture
+modello, Metal, distributed, binding/API.

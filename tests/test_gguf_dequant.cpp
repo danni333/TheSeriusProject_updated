@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,39 @@
 using namespace serius;
 
 namespace {
+
+class PackedOnlyEnv
+{
+   public:
+    PackedOnlyEnv()
+    {
+        const char *value = std::getenv("SERIUS_GGUF_PACKED_ONLY");
+        had_value_ = value != nullptr;
+        if (had_value_) previous_ = value;
+#if defined(_WIN32)
+        _putenv_s("SERIUS_GGUF_PACKED_ONLY", "1");
+#else
+        setenv("SERIUS_GGUF_PACKED_ONLY", "1", 1);
+#endif
+    }
+
+    ~PackedOnlyEnv()
+    {
+#if defined(_WIN32)
+        _putenv_s("SERIUS_GGUF_PACKED_ONLY", had_value_ ? previous_.c_str() : "");
+#else
+        if (had_value_) {
+            setenv("SERIUS_GGUF_PACKED_ONLY", previous_.c_str(), 1);
+        } else {
+            unsetenv("SERIUS_GGUF_PACKED_ONLY");
+        }
+#endif
+    }
+
+   private:
+    bool had_value_ = false;
+    std::string previous_;
+};
 
 // fp16 -> fp32, standalone copy so the test does not depend on loader internals.
 float h2f(uint16_t h)
@@ -258,6 +292,44 @@ TEST(GGUFDequantTest, Q2KMatchesGgmlReference)
     EXPECT_EQ(qit->second.in, 256u);
     EXPECT_EQ(qit->second.out, 4u);
     EXPECT_TRUE(qit->second.valid());
+}
+
+TEST(GGUFDequantTest, PackedOnlyKeepsThreeDimensionalMoeExpertsPacked)
+{
+    const auto path = std::filesystem::temp_directory_path() / "serius_test_moe_experts.gguf";
+    std::filesystem::remove(path);
+
+    std::vector<TestTensor> tensors = {
+        {"blk.0.ffn_gate_exps.weight", static_cast<uint32_t>(io::GGMLType::Q4_K), {256, 1, 2},
+         std::vector<uint8_t>(2 * 144, 0)},
+        {"blk.0.ffn_down_exps.weight", static_cast<uint32_t>(io::GGMLType::Q6_K), {256, 1, 2},
+         std::vector<uint8_t>(2 * 210, 0)},
+    };
+    write_min_gguf(path, tensors);
+
+    std::unordered_map<std::string, quant::QuantWeight> qmap;
+    std::unordered_map<std::string, core::Tensor> loaded;
+    {
+        PackedOnlyEnv packed_only;
+        loaded = io::load_all_tensors(path.string(), &qmap);
+    }
+    std::filesystem::remove(path);
+
+    EXPECT_TRUE(loaded.empty());
+    ASSERT_EQ(qmap.count("blk.0.ffn_gate_exps.weight"), 1u);
+    const auto &gate = qmap.at("blk.0.ffn_gate_exps.weight");
+    EXPECT_EQ(gate.type, quant::QuantType::Q4_K);
+    EXPECT_EQ(gate.in, 256u);
+    EXPECT_EQ(gate.out, 2u);
+    EXPECT_TRUE(gate.valid());
+
+    ASSERT_EQ(qmap.count("blk.0.ffn_down_exps.weight"), 1u);
+    const auto &down = qmap.at("blk.0.ffn_down_exps.weight");
+    EXPECT_EQ(down.type, quant::QuantType::Q8_0);
+    EXPECT_EQ(down.in, 256u);
+    EXPECT_EQ(down.out, 2u);
+    EXPECT_TRUE(down.valid());
+    EXPECT_EQ(down.bytes.size(), 2u * 8u * quant::QuantWeight::block_bytes(quant::QuantType::Q8_0));
 }
 
 TEST(GGUFDequantTest, Q6KTwoDimensionalWeightsUseQ8ForFidelity)

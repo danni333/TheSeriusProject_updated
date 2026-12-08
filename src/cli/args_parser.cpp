@@ -28,6 +28,7 @@ const ArgsParser::Flag *ArgsParser::find_flag(const std::string &name) const
 
 bool ArgsParser::parse(int argc, char **argv)
 {
+    parsed_flags_.clear();
     positionals_.clear();
     error_.clear();
 
@@ -62,9 +63,7 @@ bool ArgsParser::parse(int argc, char **argv)
                 value = "true";  // Boolean flag
             }
 
-            // Store the value (using flag's canonical name)
-            positionals_.push_back("--" + flag->name);
-            positionals_.push_back(value);
+            parsed_flags_.emplace_back(flag->name, std::move(value));
         } else {
             // Positional argument
             positionals_.push_back(arg);
@@ -81,9 +80,9 @@ bool ArgsParser::has(const std::string &name) const
         return false;
     }
 
-    // Check if flag is in positionals
-    for (size_t i = 0; i < positionals_.size(); ++i) {
-        if (positionals_[i] == "--" + flag->name || positionals_[i] == "-" + flag->short_name) {
+    for (const auto &[k, v] : parsed_flags_) {
+        (void)v;
+        if (k == flag->name) {
             return true;
         }
     }
@@ -98,12 +97,10 @@ std::string ArgsParser::get(const std::string &name, const std::string &default_
         return default_val;
     }
 
-    // Find the flag in positionals
-    for (size_t i = 0; i < positionals_.size(); ++i) {
-        if (positionals_[i] == "--" + flag->name || positionals_[i] == "-" + flag->short_name) {
-            if (i + 1 < positionals_.size()) {
-                return positionals_[i + 1];
-            }
+    // Last occurrence wins if a flag is passed repeatedly.
+    for (auto it = parsed_flags_.rbegin(); it != parsed_flags_.rend(); ++it) {
+        if (it->first == flag->name) {
+            return it->second;
         }
     }
 

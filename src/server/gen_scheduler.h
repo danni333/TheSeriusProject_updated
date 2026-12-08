@@ -10,8 +10,9 @@
 //
 // Consumers never touch the model: streaming callers drain a per-slot
 // queue of ready SSE chunk strings; non-streaming callers wait for the
-// final GenerationResult. CUDA graphs are bypassed (single-context) —
-// the scheduler sets infer::llama_set_decode_no_graph on GPU models.
+// final GenerationResult. Decode graphs stay enabled: single-slot steps
+// (m==1) go through the CUDA-graph path, multi-slot steps use the fused
+// Mx1 kernels — see infer::llama_decode_batch.
 
 #include <atomic>
 #include <chrono>
@@ -58,6 +59,9 @@ struct GenParams
     std::string model_name;
     /// Optional JSON Schema for grammar-constrained decoding (null = off).
     nlohmann::json json_schema = nullptr;
+    /// Choice index and [DONE] emission control for multi-choice (n > 1) streams.
+    int choice_index = 0;
+    bool emit_done = true;
 };
 
 /// Per-request generation state shared between scheduler and consumer.
@@ -188,7 +192,7 @@ class LlamaGenScheduler
 /// gen_slot_stream writes each queued SSE payload to the sink and marks
 /// the slot cancelled if the client goes away.
 GenerationResult gen_slot_result(const std::shared_ptr<GenSlot> &slot, uint64_t timeout_ms = 0);
-void gen_slot_stream(const std::shared_ptr<GenSlot> &slot, httplib::DataSink &sink);
+void gen_slot_stream(const std::shared_ptr<GenSlot> &slot, httplib::DataSink &sink, bool close_sink = true);
 
 }  // namespace server
 }  // namespace serius

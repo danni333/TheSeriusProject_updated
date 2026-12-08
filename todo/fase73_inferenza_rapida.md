@@ -569,3 +569,54 @@ SERIUS_REQUANT come flag CLI, o selezione per-tensor.
 `serius chat`/`serius generate` (mappa su SERIUS_REQUANT prima del load).
 Fix build: rimossa dichiarazione shadow `qkv_total` in
 llama_inference.cpp:634 (warning C4456→errore).
+
+## Esito Fase 73m — Quality eval via perplexity (2026-12-06)
+
+**Infrastruttura**: `serius eval --task ppl --file <corpus>` già esisteva
+(`experimental/eval/perplexity_runner.cpp`, sliding-window NLL sul decode
+path `llama_forward_single_token`). Aggiunti: flag `--requant` in cmd_eval,
+progress stderr ogni 128 token (`[ppl] scored=N ppl=X elapsed=Ys`).
+Corpus: `eval/corpus_en.txt` (getting-started+installation+supported-models,
+~2351 token). Nota: serve `SERIUS_GGUF_PACKED_ONLY=1` per il run eval su
+macchine con poca RAM libera (altrimenti ~15 GB di copie FP32).
+
+**A/B Q8_0 vs SERIUS_REQUANT=q41 (3B, --gpu cpu, context 512)**:
+
+| Config | scored | PPL | mean NLL | tok/s eval |
+|---|---|---|---|---|
+| Q8_0 baseline | 512 | 9.724 | 2.275 | 1.99 |
+| q41 | 512 | 10.079 | 2.310 | 3.49 |
+
+**ΔPPL = +3.7%** per Q8_0→Q4_1 — degrado misurato e modesto sul corpus.
+(512 token: running PPL ancora volatile 9.3-16.1; attesi run full 2351.)
+
+Nota: la prima run "bloccata" era solo mancanza di progress output +
+load lento; il runner ora stampa `[ppl]` su stderr.
+
+**Bug trovato e fixato (2026-12-06)**: il chunked sliding-window era
+degenerato — `prefix = context-1` lasciava `body_cap = 1`, quindi ogni
+chunk successive forwardava ~512 token per scopare **1 solo** token
+(~100h per il corpus). Fix in `evaluate_ids`:
+- se `ids.size() <= max_ctx` (KV cache 4096): **single pass** con KV
+  cache persistente, posizioni assolute, 1 forward/token — 2350 forward
+  totali per il corpus;
+- se > max_ctx: chunked con stride `context/2` (prefix `context-stride`
+  + body `stride`, ogni body token scored) → ~2 forward/token.
+
+**Risultati full corpus (2350/2351 token, context 512, --gpu cpu)**:
+
+| Config | PPL | mean NLL | elapsed | tok/s eval |
+|---|---|---|---|---|
+| Q8_0 baseline | **7.876** | 2.064 | 681s | 3.45 |
+| q41 | **8.115** | 2.094 | 625s | 3.76 |
+
+**ΔPPL = +3.0%** (ΔNLL = +0.030 nats) — conferma il dato a 512 token.
+
+Nota onestà sui tok/s: il gain eval (+9%) è molto minore del gain in
+generate (2.31→4.83, +109%). Differenze: (a) nel generate benchmark il
+context era corto (~100 tok) quindi GEMV dominava al 96%; (b) in eval il
+context cresce a ~2350 e l'attention KV (O(seq) memoria per token)
+cresce linearmente, diluendo il vantaggio byte/param; (c) varianza
+termica tra run. Il requant resta un win grande per decode a context
+corto, modesto a context lungo — coerente col modello "GEMV = 96% a
+ctx~0" del profiling.

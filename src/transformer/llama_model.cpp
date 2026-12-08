@@ -78,7 +78,11 @@ LLaMABlock::LLaMABlock(const LLamaConfig &config, const distributed::Distributed
     const size_t local_n_kv_heads = n_kv_heads_ / tp_size;
     const size_t local_n_q = local_n_heads * head_dim_;
     const size_t local_n_kv = local_n_kv_heads * head_dim_;
-    const size_t local_inter = config.intermediate_size / tp_size;
+    const size_t shared_intermediate_size =
+        config.moe_enabled && config.moe_shared_intermediate_size > 0
+            ? config.moe_shared_intermediate_size
+            : config.intermediate_size;
+    const size_t local_inter = shared_intermediate_size / tp_size;
 
     input_layernorm_weight = make_param({hidden_size_}, "input_layernorm");
     q_proj = make_param({hidden_size_, local_n_q}, "q_proj", defer_dense_params);

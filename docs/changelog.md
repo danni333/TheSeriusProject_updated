@@ -15,6 +15,7 @@ Cronologia ad alto livello delle modifiche principali a **TheSeriusProject**.
 - **KV cache persistente** in chat: riuso del prefisso quando il prompt è un'estensione esatta del turno precedente.
 - **BOS/EOS reali**: `BPETokenizer::bos_id()/eos_id()` popolati dalle metadata GGUF; stop corretto su `<|im_end|>`/EOS.
 - Env: `SERIUS_PREFILL_BATCH=1` (prefill batched opt-in), `SERIUS_KV_FP32=1`, `SERIUS_GGUF_ROPE_PERM=0` (diagnostica), `SERIUS_NO_AVX512`, `SERIUS_NO_QUANT`, `SERIUS_NO_FUSE`, `SERIUS_PROF`, `SERIUS_GPU_TIME`.
+- **KV cache FP16 di default** nel path LLaMA decode (legge `k16`/`v16`); `SERIUS_KV_FP32=1` per forzare lo store FP32. Risparmio ~0.5–1 GB su modelli 7B+.
 - Test: `BatchedVsSequentialPrefill` e `LLaMARealGGUFTest` (parità batched-vs-sequential su GGUF reale, `SERIUS_TEST_GGUF` per cambiare modello); `ServerTest.MultiModelRegistry`.
 - Documentazione iniziale:
   - `README.md` arricchito con panoramica, quick start e struttura del codice.
@@ -29,6 +30,13 @@ Cronologia ad alto livello delle modifiche principali a **TheSeriusProject**.
     - `troubleshooting.md`
     - `contributing.md`
     - `changelog.md`
+- **CUDA graph decode su GPU**: graph catturato per layout dense FP16 e mixed packed/dense (F4/F4b); fused Mx1 batched GPU decode per il continuous batching (`llama_decode_batch`).
+- **Chunked prefill** in `serius serve`: prompt lunghi processati a chunk sul KV cache esistente, con riuso cross-request del prefisso comune tra richieste.
+- **Grammar-constrained decoding**: `response_format` con `json_schema` accetta JSON Schema (subset documentato in `src/infer/json_grammar.*`); il scheduler propaga lo stato grammar per slot.
+- **WebSocket streaming**: endpoint WS in `serius serve --ws-port` per streaming token alternativo a SSE.
+- **Soak notturno** (`scripts/soak_nightly.ps1`): parametri `-MaxBatch`/`-MaxWaiting`/`-SlotTimeoutMs` per esercitare il continuous batching sotto stress.
+- **CUDA graph nel continuous batching**: `llama_decode_batch` instrada i decode step con una sola sequenza attiva (m==1) al path singolo con CUDA graph (~5x più veloce dell'eager); `gen_scheduler` non disabilita più i graph globalmente — restano disattivi solo con ≥2 scheduler attivi (multi-modello) o `SERIUS_NO_GRAPH=1`.
+- **Packaging Windows**: `scripts/package.ps1` produce ZIP portable + MSI WiX (con checksum SHA-256 e firma-code opzionale); `scripts/install.ps1` è l'installer one-liner.
 
 ### Changed
 
@@ -48,6 +56,9 @@ Cronologia ad alto livello delle modifiche principali a **TheSeriusProject**.
 
 ### Fixed
 
+- **Parità errori OpenAI**: shape errori standard (`error.message`/`type`), errori dedicati su parametri utente non validi; input guardrails applicati anche a `/v1/completions`; test E2E Fase 56 estesi.
+- `serius serve` fallisce subito se la porta è già in uso (prima falliva in modo poco chiaro dopo il bind).
+- **GGUF loader**: `defer_dense_params` ora applicato anche quando `tokenizer.json`/`config.json` sono presenti — evita picchi transienti di ~30 GB in RAM durante il load.
 - **BLAS dispatch con operandi non contigui**: `matmul`/`matvec`/`batched_matmul` raccoglievano male view strided/transpose (indici `i*lda+k` assunti unitari); ora gli operandi vengono materializzati in contigui e il risultato copiato indietro in `C` se serve.
 - `Tensor`: accessor e marker di dirty allineati al nuovo path contiguo (vedi sopra).
 

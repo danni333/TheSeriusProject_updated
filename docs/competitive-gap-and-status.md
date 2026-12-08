@@ -2,6 +2,10 @@
 
 **Aggiornamento:** 2026-11-22 (sezioni 2, 4.1, 4.2, 5 riviste su codice corrente; vedi anche `AUDIT_STUBS_AND_GAPS_2026-11-22.md` per l'audit stub/placeholder completo).
 
+> **2026-12-06**: per la gap analysis orientata al cliente (cosa manca per
+> essere vendibile) e il piano d'azione a fasi, vedi
+> `todo/roadmap_cliente_2026-12-06.md`.
+
 ---
 
 ## 1. Posizionamento
