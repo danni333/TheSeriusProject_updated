@@ -176,6 +176,10 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
                 config.max_position_embeddings = mc.max_seq_len;
                 config.rope_theta = mc.rope_theta;
                 config.rms_norm_eps = mc.rms_norm_eps;
+                config.sliding_window_size = mc.sliding_window_size;
+                config.attention_softcap = mc.attention_softcap;
+                config.logit_softcap = mc.logit_softcap;
+                config.embedding_scale = mc.embedding_scale;
                 // GGUF has no reliable vocab_size key for all archs; the
                 // tokenizer (loaded from the same file) knows the truth.
                 if (tokenizer.vocab_size() > 0) {

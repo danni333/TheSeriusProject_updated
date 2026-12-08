@@ -1520,7 +1520,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             }
         } else if (info.dtype == GGMLType::Q4_0) {
             const size_t block_count = (numel + 31) / 32;
-            std::vector<uint8_t> packed(block_count * 18);
+            quant::QuantBytes packed(block_count * 18);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
             const bool will_pack = quant_out != nullptr && shape.size() == 2;
             if (need_dense(will_pack)) {
@@ -1537,7 +1537,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             }
         } else if (info.dtype == GGMLType::Q4_1) {
             const size_t block_count = (numel + 31) / 32;
-            std::vector<uint8_t> packed(block_count * 20);
+            quant::QuantBytes packed(block_count * 20);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
             const bool will_pack = quant_out != nullptr && shape.size() == 2;
             if (need_dense(will_pack)) {
@@ -1554,7 +1554,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             }
         } else if (info.dtype == GGMLType::Q8_0) {
             const size_t block_count = (numel + 31) / 32;
-            std::vector<uint8_t> packed(block_count * 34);
+            quant::QuantBytes packed(block_count * 34);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
             const bool will_pack = quant_out != nullptr && shape.size() == 2;
             if (need_dense(will_pack)) {
@@ -1575,7 +1575,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
                 continue;
             }
             const size_t sb_count = numel / 256;
-            std::vector<uint8_t> packed(sb_count * 144);
+            quant::QuantBytes packed(sb_count * 144);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
             // `packed_ptr` stays valid for the dequant below even when the
             // native path moves `packed` into qw.bytes (move steals the
@@ -1610,7 +1610,7 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
                 continue;
             }
             const size_t sb_count = numel / 256;
-            std::vector<uint8_t> packed(sb_count * 176);
+            quant::QuantBytes packed(sb_count * 176);
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
             const uint8_t *packed_ptr = packed.data();
             quant::QuantWeight qw;
@@ -1993,6 +1993,14 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
             config.rope_theta = fvalue;
         } else if (skey == "attention.layer_norm_rms_epsilon" && read_float_value(f, type, &fvalue)) {
             config.rms_norm_eps = fvalue;
+        } else if (skey == "attn_logit_softcapping" && read_float_value(f, type, &fvalue)) {
+            // Gemma2 GGUF key for attention softcap
+            config.attention_softcap = fvalue;
+        } else if ((skey == "logit_softcap" || skey == "attention.logit_softcap") && read_float_value(f, type, &fvalue)) {
+            config.attention_softcap = fvalue;
+            config.logit_softcap = fvalue;
+        } else if (skey == "embedding_scale" && read_float_value(f, type, &fvalue)) {
+            config.embedding_scale = fvalue;
         } else if (read_scalar_value(f, type, &value)) {
             if (skey == "vocab_size") {
                 config.vocab_size = static_cast<size_t>(value);
@@ -2009,6 +2017,8 @@ serius::model::ModelConfig gguf_to_model_config(const std::string &path)
                 config.d_ff = static_cast<size_t>(value);
             } else if (skey == "context_length") {
                 config.max_seq_len = static_cast<size_t>(value);
+            } else if (skey == "sliding_window" || skey == "attention.sliding_window") {
+                config.sliding_window_size = static_cast<size_t>(value);
             }
         } else {
             if (!skip_gguf_value(f, type)) {
