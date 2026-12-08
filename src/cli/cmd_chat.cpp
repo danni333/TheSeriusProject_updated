@@ -138,7 +138,6 @@ int cmd_chat(int argc, char **argv)
     if (model_path.empty() && !parser.positionals().empty()) {
         model_path = parser.positionals().front();
     }
-    std::string model_type = parser.get("type", "llama");
     float temperature = parser.get_float("temperature", defaults::kTemperature);
     int top_k = parser.get_int("top-k", defaults::kTopK);
     float top_p = parser.get_float("top-p", defaults::kTopP);
@@ -154,16 +153,6 @@ int cmd_chat(int argc, char **argv)
     if (seed == 0) {
         std::random_device rd;
         seed = rd();
-    }
-
-    // Qwen2-family models (GGUF arch "qwen2", HF config.json) run through
-    // the LLaMA path: architecture specifics come from config/metadata.
-    if (model_type == "qwen") {
-        model_type = "llama";
-    }
-    if (model_type != "llama") {
-        std::cerr << "Model type '" << model_type << "' not yet fully wired in CLI chat.\n";
-        return 1;
     }
 
     // --gpu-layers accepts "auto" (fit-based, the default), "0" (never

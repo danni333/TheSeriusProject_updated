@@ -19,6 +19,7 @@ constexpr float ATTENTION_MASK_VAL = -1e9F;
 using core::autograd::ops::add;
 using core::autograd::ops::contiguous;
 using core::autograd::ops::fused_masked_softmax;
+using core::autograd::ops::gelu;
 using core::autograd::ops::matmul;
 using core::autograd::ops::mul_scalar;
 using core::autograd::ops::reshape;
@@ -63,6 +64,13 @@ LLaMABlock::LLaMABlock(const LLamaConfig &config, const distributed::Distributed
       head_dim_(config.hidden_size / config.num_attention_heads),
       rms_norm_eps_(config.rms_norm_eps),
       rope_theta_(config.rope_theta),
+      architecture_(config.architecture),
+      sliding_window_size_(config.sliding_window_size),
+      attention_softcap_(config.attention_softcap),
+      logit_softcap_(config.logit_softcap),
+      embedding_scale_(config.embedding_scale),
+      partial_rotary_(config.partial_rotary),
+      layernorm_(config.layernorm),
       topology_(topology)
 {
     const size_t tp_size = static_cast<size_t>(topology_.tp_size);
@@ -91,6 +99,9 @@ LLaMABlock::~LLaMABlock() = default;
 Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
 {
     using namespace core::autograd::ops;
+    const size_t seq_len = input->data.shape()[0];
+
+    // Pre-attention norm (Gemma/Mistral/Phi/LLaMA all use RMSNorm)
     Node *normed = rmsnorm(input, input_layernorm_weight.get(), rms_norm_eps_);
     Node *query_node = matmul(normed, q_proj.get());
     Node *key_node = matmul(normed, k_proj.get());
@@ -109,7 +120,6 @@ Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
     query_node = rope_out.queries;
     key_node = rope_out.keys;
 
-    const size_t seq_len = input->data.shape()[0];
     Node *query_rs = reshape(query_node, {seq_len, n_heads_, head_dim_});
     Node *key_rs = reshape(key_node, {seq_len, n_kv_heads_, head_dim_});
     Node *value_rs = reshape(value_node, {seq_len, n_kv_heads_, head_dim_});
@@ -139,10 +149,14 @@ Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
     Node *key_transposed = transpose(key_rs, 1, 2);
     Node *scores = matmul(query_rs, key_transposed);
     const float attention_scale = 1.0F / std::sqrt(static_cast<float>(head_dim_));
+
+    // Causal mask; sliding-window mask for Mistral/Gemma sliding layers
     core::Tensor causal_mask({seq_len, seq_len});
     for (size_t r_idx = 0; r_idx < seq_len; ++r_idx) {
         for (size_t c_idx = 0; c_idx < seq_len; ++c_idx) {
-            causal_mask.at(r_idx, c_idx) = (c_idx > r_idx) ? ATTENTION_MASK_VAL : 0.0F;
+            bool causal = c_idx > r_idx;
+            bool sliding = sliding_window_size_ > 0 && (r_idx - c_idx) > sliding_window_size_;
+            causal_mask.at(r_idx, c_idx) = (causal || sliding) ? ATTENTION_MASK_VAL : 0.0F;
         }
     }
     Node *probs = fused_masked_softmax(scores, causal_mask, attention_scale);
@@ -153,6 +167,15 @@ Node *LLaMABlock::forward(Node *input, size_t pos_offset) const
     Node *res1 = add(input, attn_out);
 
     Node *normed2 = rmsnorm(res1, post_attention_layernorm_weight.get(), rms_norm_eps_);
+
+    // MLP: Gemma uses a non-gated GeLU MLP; LLaMA/Mistral/Phi use gated SwiGLU (SiLU).
+    if (architecture_ == ModelArchitecture::kGemma) {
+        Node *up_node = matmul(normed2, up_proj.get());
+        up_node = gelu(up_node);
+        Node *mlp_out = matmul(up_node, down_proj.get());
+        return add(res1, mlp_out);
+    }
+
     Node *gate = matmul(normed2, gate_proj.get());
     Node *up_node = matmul(normed2, up_proj.get());
     gate = silu(gate);

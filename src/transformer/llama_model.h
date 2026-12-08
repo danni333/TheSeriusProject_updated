@@ -21,6 +21,14 @@ constexpr size_t DEFAULT_MAX_POS = 2048;
 constexpr float EPSILON_DEFAULT = 1e-5F;
 constexpr float ROPE_THETA_DEFAULT = 10000.0F;
 
+enum class ModelArchitecture
+{
+    kLlama,   // LLaMA 2/3, Qwen 2/2.5: RMSNorm + SiLU/SwiGLU + RoPE pieno + attention densa
+    kGemma,   // Gemma: RMSNorm + GeLU MLP non-gated + softcap + emb scale + attn globale/sliding
+    kMistral, // Mistral: RMSNorm + SiLU/SwiGLU + sliding-window attention + RoPE
+    kPhi,     // Phi: RMSNorm + rotary parziale + RoPE scaling
+};
+
 /// LLaMA/HuggingFace config (config.json from HF).
 struct LLamaConfig
 {
@@ -33,6 +41,14 @@ struct LLamaConfig
     size_t max_position_embeddings = DEFAULT_MAX_POS;
     float rms_norm_eps = EPSILON_DEFAULT;
     float rope_theta = ROPE_THETA_DEFAULT;
+
+    ModelArchitecture architecture = ModelArchitecture::kLlama;
+    size_t sliding_window_size = 0;   // 0 = attention su tutto il contesto
+    float attention_softcap = 0.0f;   // 0 = disabilitato (Gemma ~30.0)
+    float logit_softcap = 0.0f;       // 0 = disabilitato (Gemma ~30.0)
+    float embedding_scale = 1.0f;     // Gemma scala gli embedding per sqrt(d_model)
+    bool partial_rotary = false;      // Phi: RoPE solo su un sotto-insieme di dimensioni
+    bool layernorm = false;           // true → LayerNorm (con beta) invece di RMSNorm
 };
 
 /// One LLaMA decoder layer: RMSNorm, Q/K/V/O attention, RMSNorm, MLP (gate/up/down + SiLU).
@@ -90,6 +106,13 @@ class LLaMABlock
     size_t head_dim_;
     float rms_norm_eps_;
     float rope_theta_;
+    ModelArchitecture architecture_;
+    size_t sliding_window_size_;
+    float attention_softcap_;
+    float logit_softcap_;
+    float embedding_scale_;
+    bool partial_rotary_;
+    bool layernorm_;
     distributed::DistributedTopology topology_;
 };
 

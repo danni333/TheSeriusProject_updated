@@ -1272,6 +1272,75 @@ static void llama_mlp_layer_cpu(const model::LLaMABlock *block, float *hidden_st
     // Zero-copy non-owning view on already computed normed_states
     Tensor normed_tensor(normed_states, {seq_len, hidden_dim});
 
+    const bool is_gemma = cfg.architecture == model::ModelArchitecture::kGemma;
+    // Gemma: non-gated GeLU MLP — up_proj -> GeLU -> down_proj, no gate_proj.
+    if (is_gemma) {
+        thread_local std::vector<float> up_v, down_v;
+        up_v.resize(seq_len * intermediate_dim);
+        down_v.resize(seq_len * hidden_dim);
+        Tensor up_buf(up_v.data(), {seq_len, intermediate_dim});
+        Tensor down_proj_out(down_v.data(), {seq_len, hidden_dim});
+
+        // up projection
+        bool up_done = false;
+        if (seq_len == 1 && block->up_w.valid() && block->up_w.in == hidden_dim &&
+            block->up_w.out == intermediate_dim) {
+            core::blas::matvec_q(block->up_w, normed_tensor.data(), up_buf.data());
+            up_done = true;
+        } else if (seq_len > 1 && block->up_w.valid() && block->up_w.in == hidden_dim &&
+                   block->up_w.out == intermediate_dim &&
+                   proj_quant_gemm(block->up_w, normed_tensor.data(), up_buf.data(), seq_len, hidden_dim,
+                                   intermediate_dim)) {
+            // batched packed path
+        }
+        if (!up_done) {
+            thread_local std::vector<float> dq_scratch, dq_hf;
+            core::blas::matmul(normed_tensor,
+                               proj_dense(block->up_proj.get(), block->up_w, hidden_dim, intermediate_dim,
+                                          dq_scratch, dq_hf),
+                               up_buf);
+        }
+
+        // GeLU activation (tanh approximation) in place on up_buf
+        float *u_ptr = up_buf.data();
+        const size_t total_mlp_elem = seq_len * intermediate_dim;
+        for (size_t i = 0; i < total_mlp_elem; ++i) {
+            const float x = u_ptr[i];
+            const float x3 = x * x * x;
+            u_ptr[i] = 0.5f * x * (1.0f + std::tanhf(0.7978845608028654f * (x + 0.044715f * x3)));
+        }
+
+        // down projection
+        const bool use_quant_down = (seq_len == 1) && block->down_w.valid() && block->down_w.in == intermediate_dim &&
+                                    block->down_w.out == hidden_dim;
+        const double t_sd0 = prof ? prof::now() : 0.0;
+        if (use_quant_down) {
+            core::blas::matvec_q(block->down_w, up_buf.data(), down_proj_out.data());
+        } else {
+            thread_local std::vector<float> dq_scratch, dq_hf;
+            core::blas::matmul(up_buf,
+                               proj_dense(block->down_proj.get(), block->down_w, intermediate_dim, hidden_dim,
+                                          dq_scratch, dq_hf),
+                               down_proj_out);
+        }
+        if (prof) {
+            prof::acc().mlp_rest += prof::now() - t_sd0;
+        }
+
+        if (topology.is_tensor_parallel()) {
+            topology.tp_comm->all_reduce(down_proj_out.data(), down_proj_out.size(), distributed::ReduceOp::Sum);
+        }
+
+        for (size_t i = 0; i < seq_len * hidden_dim; ++i) {
+            hidden_states[i] += down_proj_out[i];
+        }
+        if (prof) {
+            prof::acc().mlp += prof::now() - t_mlp0;
+        }
+        return;
+    }
+
+    // === LLaMA / Mistral / Phi: gated SwiGLU (SiLU(gate) * up) MLP (unchanged) ===
     thread_local std::vector<float> gate_v, up_v, down_v;
     gate_v.resize(seq_len * intermediate_dim);
     up_v.resize(seq_len * intermediate_dim);
@@ -2028,6 +2097,13 @@ std::vector<Tensor> llama_decode_batch(const model::LLaMAModel &model, const std
     const size_t m = token_ids.size();
     SERIUS_CHECK(positions.size() == m && caches.size() == m,
                  "llama_decode_batch: token_ids/positions/caches size mismatch");
+    // Single active sequence: take the regular single-token path so GPU
+    // models keep the CUDA graph (~5x faster than the eager batch decode).
+    // Graph capture is per (model, cache); alternating 1<->M>1 may recapture,
+    // which is still cheaper than paying eager decode on every M=1 step.
+    if (m == 1) {
+        return {llama_forward_single_token(model, token_ids[0], positions[0], caches[0])};
+    }
     std::vector<Tensor> out;
     out.reserve(m);
 #ifdef SERIUS_USE_CUDA

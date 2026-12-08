@@ -186,6 +186,22 @@ std::unique_ptr<LlamaCliModel> load_llama_cli_model(const std::string &model_pat
         }
     }
 
+    // Detect architecture from GGUF metadata so LLaMABlock::forward can branch
+    // on Gemma (GeLU non-gated MLP + sliding window) / Mistral (sliding window)
+    // / Phi (partial rotary) vs the default LLaMA path.
+    if (!gguf_candidate.empty()) {
+        const std::string arch = io::gguf_architecture(gguf_candidate);
+        if (arch == "gemma" || arch == "gemma2") {
+            config.architecture = model::ModelArchitecture::kGemma;
+        } else if (arch == "mistral" || arch == "mixtral") {
+            config.architecture = model::ModelArchitecture::kMistral;
+        } else if (arch == "phi" || arch == "phi2" || arch == "phi3") {
+            config.architecture = model::ModelArchitecture::kPhi;
+        } else {
+            config.architecture = model::ModelArchitecture::kLlama;  // llama, qwen2, qwen2.5, ...
+        }
+    }
+
     if (config.vocab_size == 0) {
         config.vocab_size = tokenizer.vocab_size() > 0 ? tokenizer.vocab_size() : 32000;
     }

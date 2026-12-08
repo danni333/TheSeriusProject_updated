@@ -577,6 +577,26 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         }
     };
 
+    // Try several tensor-name candidates per slot; succeed on the first match.
+    // Packed-only quantized 2D weights are satisfied via qmap (dequantizable).
+    auto require_tensor_any = [&](const std::vector<std::string> &names, float *dst, size_t rows, size_t cols,
+                                  bool transpose, bool allow_prefix = false) -> bool {
+        for (const auto &n : names) {
+            bool ok = copy_tensor(n, dst, rows, cols, transpose, allow_prefix);
+            if (!ok && packed_only && n != "token_embd.weight" && n != "output.weight") {
+                auto qit = qmap.find(n);
+                if (qit != qmap.end() && io::quant_weight_dequantizable(qit->second)) {
+                    ok = true;
+                }
+            }
+            if (ok) {
+                return true;
+            }
+        }
+        missing_required.push_back(names.front());
+        return false;
+    };
+
     // Embedding (no transpose: rows=vocab_size, cols=hidden)
     if (model->embed_tokens() != nullptr) {
         require_tensor("token_embd.weight", model->embed_tokens()->data.data(), vocab_size, hidden, false, true);
@@ -597,31 +617,58 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
     }();
 
     // Layers — local index li maps to global transformer layer pp_start+li.
+    const bool is_gemma = cfg.architecture == model::ModelArchitecture::kGemma;
+    // Gemma GGUFs store Q/K in plain HF order — no RoPE head-pair permutation.
+    const bool do_rope_perm = rope_perm && !is_gemma;
     for (size_t li = 0; li < model->layers().size(); ++li) {
         const size_t l = pp_start + li;
         if (l >= num_layers) break;
         model::LLaMABlock *block = model->layers()[li].get();
         std::string pfx = "blk." + std::to_string(l) + ".";
 
-        require_tensor(pfx + "attn_norm.weight", block->input_layernorm_weight->data.data(), 1, hidden, false);
-        require_tensor(pfx + "attn_q.weight", block->q_proj->data.data(), hidden, hidden, true);
-        require_tensor(pfx + "attn_k.weight", block->k_proj->data.data(), kv_dim, hidden, true);
-        // GGUF permutes Q/K head_dim pairs for RoPE (llama arch only); restore HF ordering.
-        // Packed-only loads keep the FP32 buffers empty — the permutation is
-        // applied to the packed rows in take_quant() instead.
-        if (rope_perm && block->q_proj->data.size() > 0) {
-            unpermute_gguf_rope_heads(block->q_proj->data.data(), hidden, hidden, head_dim);
-            unpermute_gguf_rope_heads(block->k_proj->data.data(), hidden, kv_dim, head_dim);
+        if (is_gemma) {
+            // Gemma tensor-name candidates: llama.cpp GGUF convention first,
+            // then the `attention.*`/`post_attention_norm.*` variants.
+            require_tensor_any({pfx + "attn_norm.weight", pfx + "attention_norm.weight"},
+                               block->input_layernorm_weight->data.data(), 1, hidden, false);
+            require_tensor_any({pfx + "attn_q.weight", pfx + "attention.q_weight"},
+                               block->q_proj->data.data(), hidden, hidden, true);
+            require_tensor_any({pfx + "attn_k.weight", pfx + "attention.k_weight"},
+                               block->k_proj->data.data(), kv_dim, hidden, true);
+            require_tensor_any({pfx + "attn_v.weight", pfx + "attention.v_weight"},
+                               block->v_proj->data.data(), kv_dim, hidden, true);
+            copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, hidden, false);
+            copy_tensor(pfx + "attn_k.bias", block->k_bias->data.data(), 1, kv_dim, false);
+            copy_tensor(pfx + "attn_v.bias", block->v_bias->data.data(), 1, kv_dim, false);
+            require_tensor_any({pfx + "attn_output.weight", pfx + "attention.output.weight"},
+                               block->o_proj->data.data(), hidden, hidden, true);
+            require_tensor_any({pfx + "ffn_norm.weight", pfx + "post_attention_norm.weight",
+                                pfx + "post_attention_layernorm.weight"},
+                               block->post_attention_layernorm_weight->data.data(), 1, hidden, false);
+            // Gemma MLP is non-gated: up_proj + down_proj only; gate_proj stays zero.
+            require_tensor_any({pfx + "ffn_up.weight"}, block->up_proj->data.data(), inter_size, hidden, true);
+            require_tensor_any({pfx + "ffn_down.weight"}, block->down_proj->data.data(), hidden, inter_size, true);
+        } else {
+            require_tensor(pfx + "attn_norm.weight", block->input_layernorm_weight->data.data(), 1, hidden, false);
+            require_tensor(pfx + "attn_q.weight", block->q_proj->data.data(), hidden, hidden, true);
+            require_tensor(pfx + "attn_k.weight", block->k_proj->data.data(), kv_dim, hidden, true);
+            // GGUF permutes Q/K head_dim pairs for RoPE (llama arch only); restore HF ordering.
+            // Packed-only loads keep the FP32 buffers empty — the permutation is
+            // applied to the packed rows in take_quant() instead.
+            if (do_rope_perm && block->q_proj->data.size() > 0) {
+                unpermute_gguf_rope_heads(block->q_proj->data.data(), hidden, hidden, head_dim);
+                unpermute_gguf_rope_heads(block->k_proj->data.data(), hidden, kv_dim, head_dim);
+            }
+            require_tensor(pfx + "attn_v.weight", block->v_proj->data.data(), kv_dim, hidden, true);
+            copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, hidden, false);
+            copy_tensor(pfx + "attn_k.bias", block->k_bias->data.data(), 1, kv_dim, false);
+            copy_tensor(pfx + "attn_v.bias", block->v_bias->data.data(), 1, kv_dim, false);
+            require_tensor(pfx + "attn_output.weight", block->o_proj->data.data(), hidden, hidden, true);
+            require_tensor(pfx + "ffn_norm.weight", block->post_attention_layernorm_weight->data.data(), 1, hidden, false);
+            require_tensor(pfx + "ffn_gate.weight", block->gate_proj->data.data(), inter_size, hidden, true);
+            require_tensor(pfx + "ffn_up.weight", block->up_proj->data.data(), inter_size, hidden, true);
+            require_tensor(pfx + "ffn_down.weight", block->down_proj->data.data(), hidden, inter_size, true);
         }
-        require_tensor(pfx + "attn_v.weight", block->v_proj->data.data(), kv_dim, hidden, true);
-        copy_tensor(pfx + "attn_q.bias", block->q_bias->data.data(), 1, hidden, false);
-        copy_tensor(pfx + "attn_k.bias", block->k_bias->data.data(), 1, kv_dim, false);
-        copy_tensor(pfx + "attn_v.bias", block->v_bias->data.data(), 1, kv_dim, false);
-        require_tensor(pfx + "attn_output.weight", block->o_proj->data.data(), hidden, hidden, true);
-        require_tensor(pfx + "ffn_norm.weight", block->post_attention_layernorm_weight->data.data(), 1, hidden, false);
-        require_tensor(pfx + "ffn_gate.weight", block->gate_proj->data.data(), inter_size, hidden, true);
-        require_tensor(pfx + "ffn_up.weight", block->up_proj->data.data(), inter_size, hidden, true);
-        require_tensor(pfx + "ffn_down.weight", block->down_proj->data.data(), hidden, inter_size, true);
     }
 
     memprof("post-layer-copies");
@@ -682,7 +729,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             if (rb == 0 || w.bytes.size() < w.out * rb) {
                 return w;
             }
-            std::vector<uint8_t> perm(w.bytes.size());
+            quant::QuantBytes perm(w.bytes.size());
             for (size_t h = 0; h < nh; ++h) {
                 for (size_t s = 0; s < head_dim; ++s) {
                     // HF row s <- GGUF row: first half even slots, second half odd.
@@ -843,13 +890,13 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
         const bool gu_fused = block->gate_up_w.valid() && block->gate_up_w.in == hidden &&
             block->gate_up_w.out == 2 * inter_size;
         if (qkv_fused) {
-            std::vector<uint8_t>().swap(block->q_w.bytes);
-            std::vector<uint8_t>().swap(block->k_w.bytes);
-            std::vector<uint8_t>().swap(block->v_w.bytes);
+            quant::QuantBytes().swap(block->q_w.bytes);
+            quant::QuantBytes().swap(block->k_w.bytes);
+            quant::QuantBytes().swap(block->v_w.bytes);
         }
         if (gu_fused) {
-            std::vector<uint8_t>().swap(block->gate_w.bytes);
-            std::vector<uint8_t>().swap(block->up_w.bytes);
+            quant::QuantBytes().swap(block->gate_w.bytes);
+            quant::QuantBytes().swap(block->up_w.bytes);
         }
     }
     memprof("post-quant-fusion");
@@ -921,8 +968,13 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
             // for o/down.
             const bool qkv_cov = block->qkv_w.valid() ||
                 (block->q_w.valid() && block->k_w.valid() && block->v_w.valid());
-            const bool gu_cov = block->gate_up_w.valid() ||
-                (block->gate_w.valid() && block->up_w.valid());
+            // Gemma MLP is non-gated: gate_proj/gate_w are unused; coverage
+            // rests on up_proj (+ fused gate_up_w, which is invalid for Gemma).
+            const bool gu_cov = is_gemma
+                ? (block->gate_up_w.valid() || block->up_w.valid())
+                : (block->gate_up_w.valid() || (block->gate_w.valid() && block->up_w.valid()));
+            // Gemma MLP is non-gated: gate_proj is unused and intentionally empty.
+            const bool gate_required = !is_gemma;
             auto missing_weight = [&](core::autograd::Node *param, bool covered) {
                 return param != nullptr && param->data.size() == 0 && !covered;
             };
@@ -930,7 +982,7 @@ bool load_llama_weights_from_gguf_file(const std::string &gguf_path, model::LLaM
                 missing_weight(block->k_proj.get(), qkv_cov) ||
                 missing_weight(block->v_proj.get(), qkv_cov) ||
                 missing_weight(block->o_proj.get(), block->o_w.valid()) ||
-                missing_weight(block->gate_proj.get(), gu_cov) ||
+                (gate_required && missing_weight(block->gate_proj.get(), gu_cov)) ||
                 missing_weight(block->up_proj.get(), gu_cov) ||
                 missing_weight(block->down_proj.get(), block->down_w.valid())) {
                 std::cerr << "[Loader] packed-only: a projection has neither FP32 nor packed weights - "
