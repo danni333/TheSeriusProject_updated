@@ -646,6 +646,41 @@ void quantize_f32_to_q41(const float *w, size_t in, size_t out, quant::QuantWeig
     }
 }
 
+void quantize_f32_to_q80(const float *w, size_t in, size_t out, quant::QuantWeight &qw)
+{
+    if (in == 0 || out == 0 || (in % 32) != 0) {
+        return;
+    }
+    const size_t blocks_per_row = in / 32;
+    qw.type = quant::QuantType::Q8_0;
+    qw.in = in;
+    qw.out = out;
+    qw.bytes.assign(out * blocks_per_row * 34, 0);
+    for (size_t row = 0; row < out; ++row) {
+        const float *row_values = w + row * in;
+        uint8_t *row_bytes = qw.bytes.data() + row * blocks_per_row * 34;
+        for (size_t block = 0; block < blocks_per_row; ++block) {
+            const float *values = row_values + block * 32;
+            float max_abs = 0.0f;
+            for (size_t i = 0; i < 32; ++i) {
+                max_abs = std::max(max_abs, std::fabs(values[i]));
+            }
+            const float scale = max_abs / 127.0f;
+            const float inverse_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+            uint8_t *packed = row_bytes + block * 34;
+            const uint16_t scale16 = f32_to_f16(scale);
+            packed[0] = static_cast<uint8_t>(scale16 & 0xFF);
+            packed[1] = static_cast<uint8_t>(scale16 >> 8);
+            auto *quantized = reinterpret_cast<int8_t *>(packed + 2);
+            for (size_t i = 0; i < 32; ++i) {
+                const int value = static_cast<int>(std::lrintf(values[i] * inverse_scale));
+                quantized[i] = static_cast<int8_t>(std::clamp(value, -127, 127));
+            }
+        }
+    }
+}
+
+
 // Dequantize Q8_0 packed rows to dense fp32 in [out][in] row-major order
 // (same layout dequantize_quant_weight_dense produces).
 void q80_dequant_f32(const quant::QuantWeight &w, float *f32)
@@ -1640,13 +1675,12 @@ std::unordered_map<std::string, core::Tensor> load_all_tensors(
             f.read(reinterpret_cast<char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
             values.resize(numel);
             dequantize_q6_k(packed.data(), numel, values.data());
-            // No native Q6_K GEMV kernel: requantize to Q4_1 so these tensors
-            // (attn_v, ffn_down in Q4_K_M mixes) still use the fast path.
+            // Q8_0 preserves more of the native Q6_K precision than Q4_1.
             // token_embd is skipped — it only feeds gather + the lm_head
             // fallback, which requantizes from FP32 anyway.
             if (quant_out != nullptr && shape.size() == 2 && info.name != "token_embd.weight") {
                 quant::QuantWeight qw;
-                quantize_f32_to_q41(values.data(), shape[0], shape[1], qw);
+                quantize_f32_to_q80(values.data(), shape[0], shape[1], qw);
                 if (qw.valid()) {
                     quant_out->emplace(info.name, std::move(qw));
                 }

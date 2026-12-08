@@ -2,6 +2,7 @@
 
 #include <filesystem>
 
+#include "io/gguf_loader.h"
 #include "tokenizer/bpe.h"
 
 namespace serius {
@@ -51,6 +52,19 @@ TEST(TokenizerTest, SpecialTokens)
     EXPECT_EQ(tokenizer.get_id("<PAD>"), BPETokenizer::PAD_ID);
     EXPECT_EQ(tokenizer.get_id("<BOS>"), BPETokenizer::BOS_ID);
     EXPECT_EQ(tokenizer.get_id("<EOS>"), BPETokenizer::EOS_ID);
+}
+
+TEST(TokenizerTest, GgufBpeUsesMergeOrderInsteadOfTokenIds)
+{
+    io::GGUFTokenizerData data;
+    data.valid = true;
+    data.tokens = {"<unk>", "a", "b", "c", "ab", "bc", "\xc4\xa0"};
+    data.merges = {"b c", "a b"};
+
+    BPETokenizer tokenizer;
+    tokenizer.load_from_gguf(data);
+
+    EXPECT_EQ(tokenizer.encode("abc"), (std::vector<TokenId>{1, 5}));
 }
 
 TEST(TokenizerTest, SaveLoad)

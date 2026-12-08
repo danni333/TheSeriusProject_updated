@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 
@@ -20,6 +21,7 @@ void BPETokenizer::init_basic_vocab()
     vocab_.token_to_id.clear();
     vocab_.id_to_token.clear();
     vocab_.merges.clear();
+    vocab_.merge_ranks.clear();
     special_tokens_.clear();
     is_gpt2_byte_level_ = false;
     is_sentencepiece_ = false;
@@ -67,6 +69,7 @@ void BPETokenizer::train(const std::string &text, size_t target_vocab_size)
 
         std::string token_str = vocab_.id_to_token[best_pair.first] + vocab_.id_to_token[best_pair.second];
         vocab_.add_token(token_str, new_token_id);
+        vocab_.merge_ranks[best_pair] = vocab_.merges.size();
         vocab_.merges[best_pair] = new_token_id;
 
         std::vector<TokenId> new_corpus;
@@ -91,13 +94,17 @@ std::vector<TokenId> BPETokenizer::encode(const std::string &text) const
     auto encode_chunk = [&](const std::string &chunk) {
         if (chunk.empty()) return;
 
-        std::string processed_chunk;
         if (is_gpt2_byte_level_) {
-            processed_chunk.reserve(chunk.length() * 2);
             for (unsigned char c : chunk) {
-                processed_chunk += detail::BYTE_TO_GPT2_UTF8[c];
+                const std::string &symbol = detail::BYTE_TO_GPT2_UTF8[c];
+                auto vocab_it = vocab_.token_to_id.find(symbol);
+                ids.push_back(vocab_it != vocab_.token_to_id.end() ? vocab_it->second : UNK_ID);
             }
-        } else if (is_sentencepiece_) {
+            return;
+        }
+
+        std::string processed_chunk;
+        if (is_sentencepiece_) {
             processed_chunk.reserve(chunk.length() + 8);
             for (char ch : chunk) {
                 if (ch == ' ')
@@ -131,7 +138,7 @@ std::vector<TokenId> BPETokenizer::encode(const std::string &text) const
 
     if (special_tokens_.empty()) {
         encode_chunk(text);
-        if (!is_gpt2_byte_level_ && !is_sentencepiece_) {
+        if (!is_sentencepiece_) {
             ids = merge_tokens(ids);
         }
         return ids;
@@ -169,7 +176,7 @@ std::vector<TokenId> BPETokenizer::encode(const std::string &text) const
         i = next_sp_pos;
     }
 
-    if (!is_gpt2_byte_level_ && !is_sentencepiece_) {
+    if (!is_sentencepiece_) {
         ids = merge_tokens(ids);
     }
     return ids;
@@ -184,13 +191,17 @@ std::vector<TokenId> BPETokenizer::merge_tokens(std::vector<TokenId> ids) const
     while (true) {
         std::pair<TokenId, TokenId> best_pair = {-1, -1};
         TokenId best_new_id = -1;
+        size_t best_rank = std::numeric_limits<size_t>::max();
 
         for (size_t i = 0; i + 1 < ids.size(); ++i) {
-            auto it_merge = vocab_.merges.find({ids[i], ids[i + 1]});
-            if (it_merge != vocab_.merges.end()) {
-                if (best_new_id == -1 || it_merge->second < best_new_id) {
+            const std::pair<TokenId, TokenId> pair = {ids[i], ids[i + 1]};
+            auto it_merge = vocab_.merges.find(pair);
+            auto it_rank = vocab_.merge_ranks.find(pair);
+            if (it_merge != vocab_.merges.end() && it_rank != vocab_.merge_ranks.end()) {
+                if (it_rank->second < best_rank) {
+                    best_rank = it_rank->second;
                     best_new_id = it_merge->second;
-                    best_pair = it_merge->first;
+                    best_pair = pair;
                 }
             }
         }
@@ -297,7 +308,18 @@ void BPETokenizer::save(const std::string &path_str) const
     json_out["vocab"] = vocab_array;
 
     nlohmann::json merges_json = nlohmann::json::array();
+    std::vector<std::pair<size_t, std::pair<std::pair<TokenId, TokenId>, TokenId>>> ordered_merges;
+    ordered_merges.reserve(vocab_.merges.size());
     for (const auto &merge_entry : vocab_.merges) {
+        auto rank = vocab_.merge_ranks.find(merge_entry.first);
+        if (rank != vocab_.merge_ranks.end()) {
+            ordered_merges.push_back({rank->second, merge_entry});
+        }
+    }
+    std::sort(ordered_merges.begin(), ordered_merges.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (const auto &entry : ordered_merges) {
+        const auto &merge_entry = entry.second;
         merges_json.push_back({merge_entry.first.first, merge_entry.first.second, merge_entry.second});
     }
     json_out["merges"] = merges_json;
@@ -324,6 +346,7 @@ void BPETokenizer::load(const std::string &path_str)
     vocab_.token_to_id.clear();
     vocab_.id_to_token.clear();
     vocab_.merges.clear();
+    vocab_.merge_ranks.clear();
     special_tokens_.clear();
 
     // 1. Check for our internal format
@@ -337,10 +360,14 @@ void BPETokenizer::load(const std::string &path_str)
             }
         }
         if (json_in.contains("merges") && json_in["merges"].is_array()) {
+            size_t rank = 0;
             for (const auto &merge_item : json_in["merges"]) {
                 if (merge_item.is_array() && merge_item.size() == 3) {
-                    vocab_.merges[{merge_item[0], merge_item[1]}] = merge_item[2];
+                    const std::pair<TokenId, TokenId> pair = {merge_item[0], merge_item[1]};
+                    vocab_.merges[pair] = merge_item[2];
+                    vocab_.merge_ranks[pair] = rank;
                 }
+                ++rank;
             }
         }
     }
@@ -358,6 +385,7 @@ void BPETokenizer::load(const std::string &path_str)
         }
 
         if (json_in["model"].contains("merges")) {
+            size_t rank = 0;
             for (const auto &merge_item : json_in["model"]["merges"]) {
                 std::string s = merge_item.get<std::string>();
                 size_t space_pos = s.find(' ');
@@ -372,10 +400,13 @@ void BPETokenizer::load(const std::string &path_str)
                         std::string combined = t1 + t2;
                         auto it_c = vocab_.token_to_id.find(combined);
                         if (it_c != vocab_.token_to_id.end()) {
-                            vocab_.merges[{it1->second, it2->second}] = it_c->second;
+                            const std::pair<TokenId, TokenId> pair = {it1->second, it2->second};
+                            vocab_.merges[pair] = it_c->second;
+                            vocab_.merge_ranks[pair] = rank;
                         }
                     }
                 }
+                ++rank;
             }
         }
     }
@@ -482,6 +513,7 @@ void BPETokenizer::load_from_gguf(const io::GGUFTokenizerData &data)
     vocab_.token_to_id.clear();
     vocab_.id_to_token.clear();
     vocab_.merges.clear();
+    vocab_.merge_ranks.clear();
     special_tokens_.clear();
     is_gpt2_byte_level_ = false;
     is_sentencepiece_ = false;
@@ -518,7 +550,8 @@ void BPETokenizer::load_from_gguf(const io::GGUFTokenizerData &data)
     is_sentencepiece_ = (!is_gpt2_byte_level_ && vocab_.token_to_id.find("\xe2\x96\x81") != vocab_.token_to_id.end());
 
     // Build merge table from BPE merges ("token_a token_b" pairs)
-    for (const std::string &merge_str : data.merges) {
+    for (size_t rank = 0; rank < data.merges.size(); ++rank) {
+        const std::string &merge_str = data.merges[rank];
         size_t space = merge_str.find(' ');
         if (space == std::string::npos) {
             continue;
@@ -533,7 +566,9 @@ void BPETokenizer::load_from_gguf(const io::GGUFTokenizerData &data)
         std::string combined = t1 + t2;
         auto itc = vocab_.token_to_id.find(combined);
         if (itc != vocab_.token_to_id.end()) {
-            vocab_.merges[{it1->second, it2->second}] = itc->second;
+            const std::pair<TokenId, TokenId> pair = {it1->second, it2->second};
+            vocab_.merges[pair] = itc->second;
+            vocab_.merge_ranks[pair] = rank;
         }
     }
 

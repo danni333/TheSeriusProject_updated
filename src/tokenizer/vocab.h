@@ -15,8 +15,9 @@ struct Vocab
     std::unordered_map<std::string, TokenId> token_to_id;
     std::unordered_map<TokenId, std::string> id_to_token;
 
-    // Merge rules: pair of token IDs -> merged token ID
+    // Merge rules: pair of token IDs -> merged token ID and tokenizer rank
     std::map<std::pair<TokenId, TokenId>, TokenId> merges;
+    std::map<std::pair<TokenId, TokenId>, size_t> merge_ranks;
 
     void add_token(const std::string &token, TokenId id)
     {

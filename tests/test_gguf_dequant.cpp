@@ -260,6 +260,29 @@ TEST(GGUFDequantTest, Q2KMatchesGgmlReference)
     EXPECT_TRUE(qit->second.valid());
 }
 
+TEST(GGUFDequantTest, Q6KTwoDimensionalWeightsUseQ8ForFidelity)
+{
+    const auto path = std::filesystem::temp_directory_path() / "serius_test_q6k_2d.gguf";
+    std::filesystem::remove(path);
+
+    std::vector<TestTensor> tensors = {
+        {"blk.0.attn_q.weight", static_cast<uint32_t>(io::GGMLType::Q6_K), {256, 1},
+         std::vector<uint8_t>(210, 0)},
+    };
+    write_min_gguf(path, tensors);
+
+    std::unordered_map<std::string, quant::QuantWeight> qmap;
+    (void)io::load_all_tensors(path.string(), &qmap);
+    std::filesystem::remove(path);
+
+    ASSERT_EQ(qmap.count("blk.0.attn_q.weight"), 1u);
+    const auto &q = qmap.at("blk.0.attn_q.weight");
+    EXPECT_EQ(q.type, quant::QuantType::Q8_0);
+    EXPECT_EQ(q.in, 256u);
+    EXPECT_EQ(q.out, 1u);
+    EXPECT_TRUE(q.valid());
+}
+
 TEST(GGUFDequantTest, Q3KMatchesGgmlReference)
 {
     std::mt19937 rng(5678);
